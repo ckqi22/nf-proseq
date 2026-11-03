@@ -10,7 +10,7 @@ process POL2_SIGNAL_XLSX {
 
     script:
     """
-    ${params.r} ${projectDir}/bin/report/txt2xlsx.R \\
+    Rscript ${projectDir}/bin/report/txt2xlsx.R \\
         --input ${tsv} \\
         --output PROSeq_pol2_signal.xlsx \\
         --title "Pol II Active Site Signal" \\

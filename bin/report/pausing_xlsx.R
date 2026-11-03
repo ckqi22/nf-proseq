@@ -6,6 +6,7 @@
 # 每个样本一个 sheet（sheet 名 = 样本名），所有 sheet 列名与列序完全一致：
 #   TranscriptID, chr, start, end, strand, Length, Annotation,
 #   Pausing Index, Promoter Reads(-{upstream},{downstream}), GeneBody Reads({genebody_offset},TES)
+# 每张 sheet 顶部先写标题（加粗）和黄色注释块（--note_file 模板，与 txt2xlsx.R 风格一致）。
 #
 # 列来源：
 #   TranscriptID = Pausing_Index.tsv 的 transcript_id
@@ -30,6 +31,7 @@
 #       --promoter_bed promoter.bed --genebody_bed genebody.bed \
 #       [--annotation gene_annotation.txt] \
 #       [--tss_upstream 50] [--tss_downstream 300] [--genebody_offset 301] \
+#       [--title "PRO-seq Pausing Index"] [--note_file templates/pausing_index.txt] \
 #       --output PROSeq_pausing.xlsx
 # =============================================================================
 suppressPackageStartupMessages({
@@ -45,12 +47,23 @@ parser$add_argument("--annotation",                        help = "Gene annotati
 parser$add_argument("--tss_upstream",    type = "integer", default = 50,  help = "TSS upstream window (bp)")
 parser$add_argument("--tss_downstream",  type = "integer", default = 300, help = "TSS downstream window (bp)")
 parser$add_argument("--genebody_offset", type = "integer", default = 301, help = "Gene body start offset (bp)")
+parser$add_argument("--title",           default = "",    help = "Sheet title (merged, bold)")
+parser$add_argument("--note_file",       default = "",    help = "Legend/note template file (optional)")
 parser$add_argument("--output",          required = TRUE,  help = "Output xlsx path")
 args <- parser$parse_args()
 
 upstream        <- args$tss_upstream
 downstream      <- args$tss_downstream
 genebody_offset <- args$genebody_offset
+
+# ── 读注释模板并渲染窗口参数占位符 ──
+note <- ""
+if (nzchar(args$note_file) && file.exists(args$note_file)) {
+    note <- paste(readLines(args$note_file, warn = FALSE), collapse = "\n")
+    note <- gsub("{tss_upstream}",    upstream,        note, fixed = TRUE)
+    note <- gsub("{tss_downstream}",  downstream,      note, fixed = TRUE)
+    note <- gsub("{genebody_offset}", genebody_offset, note, fixed = TRUE)
+}
 
 # ── 读 Pausing_Index.tsv ──
 pi <- read.delim(args$pi, header = TRUE, sep = "\t",
@@ -71,7 +84,6 @@ gene_name <- NULL
 if (!is.null(args$annotation) && nzchar(args$annotation) && file.exists(args$annotation)) {
     ann <- read.delim(args$annotation, header = TRUE, sep = "\t",
                       stringsAsFactors = FALSE, check.names = FALSE, quote = "", comment.char = "")
-    ann[is.na(ann)] <- ""
     # 优先 gene_name 列；否则取第 2 列
     name_col <- if ("gene_name" %in% colnames(ann)) "gene_name" else colnames(ann)[2]
     if (ncol(ann) >= 2) {
@@ -111,7 +123,6 @@ if (is.null(gene_name)) {
     annotation <- rep("", nrow(pi))
 } else {
     annotation <- gene_name[pi$gene_id]
-    annotation[is.na(annotation)] <- ""
 }
 
 # 动态列名（随窗口参数变化）
@@ -147,16 +158,55 @@ for (s in samples) {
     # Excel sheet 名去非法字符 + 截断 31
     sname <- substr(gsub("[\\[\\]:*?/\\\\]", "_", s), 1, 31)
     addWorksheet(wb, sname)
-    writeData(wb, sname, df, rowNames = FALSE)
-    # 彩色表头（沿用 txt2xlsx.R 风格）+ 冻结首行
-    for (j in seq_len(ncol(df))) {
+    nc <- ncol(df)
+    cur_row <- 1
+
+    # --- 标题（加粗，合并）---
+    if (nzchar(args$title)) {
+        writeData(wb, sname, data.frame(x = args$title),
+                  startCol = 1, startRow = cur_row, colNames = FALSE)
+        mergeCells(wb, sname, cols = 1:nc, rows = cur_row)
+        addStyle(wb, sname,
+                 createStyle(fontName = "Times New Roman", fontSize = 14,
+                             textDecoration = "bold", halign = "left", valign = "center"),
+                 rows = cur_row, cols = 1:nc)
+        setRowHeights(wb, sname, rows = cur_row, heights = 24)
+        cur_row <- cur_row + 1
+    }
+
+    # --- 注释（黄色底、自动换行，合并）---
+    if (nzchar(note)) {
+        writeData(wb, sname, data.frame(x = note),
+                  startCol = 1, startRow = cur_row, colNames = FALSE)
+        mergeCells(wb, sname, cols = 1:nc, rows = cur_row)
+        addStyle(wb, sname,
+                 createStyle(fontName = "Times New Roman", fontSize = 11,
+                             fgFill = "#FFFF99", wrapText = TRUE,
+                             halign = "left", valign = "top"),
+                 rows = cur_row, cols = 1:nc)
+        note_lines <- max(1, sum(vapply(strsplit(note, "\n", fixed = TRUE)[[1]],
+                                        function(l) max(1, ceiling(nchar(l) / 80)), numeric(1))))
+        setRowHeights(wb, sname, rows = cur_row, heights = note_lines * 14 + 6)
+        cur_row <- cur_row + 1
+    }
+
+    # --- 数据（含彩色表头）---
+    header_row <- cur_row
+    writeData(wb, sname, df, startCol = 1, startRow = header_row, rowNames = FALSE)
+
+    for (j in seq_len(nc)) {
+        # 彩色表头
         addStyle(wb, sname,
                  createStyle(fontName = "Times New Roman", textDecoration = "bold",
                              fgFill = head_fill(colnames(df)[j]),
                              halign = "center", valign = "center"),
-                 rows = 1, cols = j)
+                 rows = header_row, cols = j)
+        # 列宽按表头与内容最大长度(上限 40)
+        w <- max(nchar(colnames(df)[j]),
+                 if (nrow(df)) max(nchar(as.character(df[[j]])), na.rm = TRUE) else 0)
+        setColWidths(wb, sname, cols = j, widths = min(w + 2, 40))
     }
-    freezePane(wb, sname, firstActiveRow = 2)
+    freezePane(wb, sname, firstActiveRow = header_row + 1)
     message("[pausing_xlsx] sheet '", sname, "': ", nrow(df), " transcripts")
 }
 

@@ -1,16 +1,16 @@
 #!/usr/bin/env Rscript
 # =============================================================================
 # annotate.R — Merge raw counts + normalized values + gene annotation into one
-# annotated profile table. Inner join on gene_id: only genes present in the
-# annotation table are kept.
+# annotated profile table. Left join on gene_id: every quantified gene is kept;
+# genes absent from the annotation table get empty annotation fields.
 #
 # Inputs:
 #   --raw         raw count matrix       : gene_id  Length  <sample>...
-#   --normalized  normalize.R output     : gene_id  <s>.Fpkm ...  <s>.Cpm ...
+#   --normalized  normalize.R output     : gene_id  <s>.Fpkm|Rpkm ...  <s>.Cpm ...
 #   --annotation  local annotation table : gene_id  gene_name ... GO_BP
 #
 # Output columns:
-#   Gene_id  <s>.Count ...  <s>.Fpkm ...  <s>.Cpm ...  gene_name ... GO_BP
+#   Gene_id  <s>.Count ...  <s>.Fpkm|Rpkm ...  <s>.Cpm ...  gene_name ... GO_BP
 # =============================================================================
 suppressWarnings(suppressMessages({
     library(argparser)
@@ -32,7 +32,6 @@ main <- function(argv) {
     ann  <- read.delim(argv$annotation, header = TRUE, sep = "\t",
                        stringsAsFactors = FALSE, check.names = FALSE,
                        quote = "", comment.char = "")
-    ann[is.na(ann)] <- ""
 
     # raw -> Gene_id + <s>.Count (Length dropped)
     sample_cols <- setdiff(names(raw), c("gene_id", "Length"))
@@ -51,11 +50,14 @@ main <- function(argv) {
     ann_cols <- names(ann)[-1]
     names(ann)[1] <- "Gene_id"
 
-    # inner join on Gene_id: only genes present in the annotation table
-    res <- merge(raw_out, norm, by = "Gene_id", all = FALSE, sort = FALSE)
-    res <- merge(res, ann, by = "Gene_id", all = FALSE, sort = FALSE)
+    # left join on Gene_id: keep every quantified gene; annotation is optional
+    res <- merge(raw_out, norm, by = "Gene_id", all.x = TRUE, sort = FALSE)
+    res <- merge(res, ann, by = "Gene_id", all.x = TRUE, sort = FALSE)
+    n_unann <- sum(!res$Gene_id %in% ann$Gene_id)
+    if (n_unann > 0)
+        message("[annotate] ", n_unann, " genes have no annotation (counts kept)")
 
-    # enforce column order: Gene_id, .Count, .Fpkm/.Cpm, annotation columns
+    # enforce column order: Gene_id, .Count, .Fpkm/.Rpkm/.Cpm, annotation columns
     res <- res[c("Gene_id", paste0(sample_cols, ".Count"), norm_cols, ann_cols)]
 
     write.table(res, file = argv$output, sep = "\t", quote = FALSE, row.names = FALSE)

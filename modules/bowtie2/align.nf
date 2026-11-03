@@ -24,18 +24,18 @@ process ALIGN {
         reads_args = "-1 ${reads[0]} -2 ${reads[1]}"
         flag_args = "-f 2"
     }
-    def orientation_args = meta.single_end ? "" : "--fr"
-    // 未比对 reads 单独存：SE=整条未比对(-f 4)；PE=只取 R1 未比对(-f 68=64|4，不要求 R2 状态)。
-    def unmapped_flag = meta.single_end ? "4" : "68"
+    def orientation_args = meta.single_end ? "" : "--fr"   // 恒定内向配对，不随 r1_orientation 变
+    // 未比对 reads 单独存：SE=整条未比对(-f 4)；
+    // PE=只取 signal read 未比对（signal_read=R2 → -f 132；R1 → -f 68）。
+    def unmapped_flag = meta.single_end ? "4" : (meta.signal_read == 'R2' ? "132" : "68")
     """
     set -euo pipefail
 
     first=\$(ls ${index_dir}/*.1.bt2 | head -1)
     prefix=\${first%.1.bt2}
 
-    # bowtie2 输出 SAM(含未比对)到中间文件，再从同一份 SAM 拆两条：
-    #   主 bam = mapped + MAPQ>=20(过滤条件与改前一致，主 bam 字节不变);
-    #   _unmapped.bam = R1 未比对 reads(SE 即整条未比对)，供排查/重比对。
+    # bowtie2 默认把 SAM 写到 stdout，直接转成 all.bam 落盘一次：
+    # 主 bam 与 _unmapped.bam 都从同一份 BAM 解码，不再先把 SAM 落盘再解析两遍。
     bowtie2 \\
         --end-to-end \\
         --very-sensitive \\
@@ -43,8 +43,8 @@ process ALIGN {
         -x \${prefix} \\
         ${reads_args} \\
         --threads ${task.cpus} \\
-        -S ${meta.sample}.sam \\
-        2> ${meta.sample}_summary_bowtie2.txt
+        2> ${meta.sample}_summary_bowtie2.txt \\
+        | samtools view -@ ${task.cpus} -b -o ${meta.sample}.all.bam -
 
     # 比对率 QC：overall alignment rate 低于阈值直接报错终止（失败快速，避免后续 sort 白跑）
     awk -v t="${params.threshold.mapping_rate}" '
@@ -60,11 +60,13 @@ process ALIGN {
         END { if (!found) { print "ERROR: overall alignment rate not found in bowtie2 summary" > "/dev/stderr"; exit 1 } }
     ' ${meta.sample}_summary_bowtie2.txt
 
-    samtools view -@ 2 -bS ${flag_args} -F 4 -q 20 ${meta.sample}.sam \\
+    # 主 bam = mapped + MAPQ>=20(过滤条件与改前一致)；
+    # _unmapped.bam = signal read 未比对 reads(SE 即整条未比对)，供排查/重比对。
+    samtools view -@ 2 -b ${flag_args} -F 4 -q 20 ${meta.sample}.all.bam \\
         | samtools sort -@ ${task.cpus} -o ${meta.sample}.bam
-    samtools view -@ 2 -bS -f ${unmapped_flag} ${meta.sample}.sam \\
+    samtools view -@ 2 -b -f ${unmapped_flag} ${meta.sample}.all.bam \\
         | samtools sort -@ ${task.cpus} -o ${meta.sample}_unmapped.bam
     samtools index -@ 1 ${meta.sample}.bam
-    rm -f ${meta.sample}.sam
+    rm -f ${meta.sample}.all.bam
     """
 }

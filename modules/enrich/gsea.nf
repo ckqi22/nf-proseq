@@ -11,7 +11,7 @@ process GSEA {
     mkdir gsea_result
 
     /workplace/shuixin/R/4.4.1/bin/Rscript /workplace/pipeline/code/enrichment.R \\
-        --species ${params.species} \\
+        --species ${params.reference.species} \\
         --input_dir ${diff_dir} \\
         --output_dir ./gsea_result \\
         --methods GSEA_KEGG \\

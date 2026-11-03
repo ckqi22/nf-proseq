@@ -8,8 +8,8 @@
 //   2. 按分组画 boxplot（pausing_boxplot.R）
 //
 
-include { pausing_index   } from '../modules/pause_analysis/pausing_index.nf'
-include { pausing_boxplot } from '../modules/pause_analysis/pausing_boxplot.nf'
+include { PAUSING_INDEX   } from '../modules/pause_analysis/pausing_index.nf'
+include { PAUSING_BOXPLOT } from '../modules/pause_analysis/pausing_boxplot.nf'
 
 workflow pause_analysis {
     take:
@@ -18,7 +18,7 @@ workflow pause_analysis {
     groups_config     // channel: val(map) — group_name -> [samples] (from samplesheet)
 
     main:
-    pausing_index(promoter_matrix, genebody_matrix)
+    PAUSING_INDEX(promoter_matrix, genebody_matrix)
 
     // Build the groups YAML as a plain string (a val channel).
     // NOTE: never call file() / write files inside a .map closure — that triggers
@@ -33,9 +33,9 @@ workflow pause_analysis {
         return lines.join('\n')
     }
 
-    pausing_boxplot(pausing_index.out.pi, groups_yml)
+    PAUSING_BOXPLOT(PAUSING_INDEX.out.pi, groups_yml)
 
     emit:
-    pi_all     = pausing_index.out.pi
-    pi_boxplot = pausing_boxplot.out.pdf
+    pi_all     = PAUSING_INDEX.out.pi
+    pi_boxplot = PAUSING_BOXPLOT.out.pdf
 }

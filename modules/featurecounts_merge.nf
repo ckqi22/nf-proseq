@@ -1,8 +1,6 @@
 process FEATURECOUNTS_MERGE {
     tag "${type}"
 
-    container "nf-proseq:1.0.0"
-
     input:
     path(counts)          // list of per-sample *.featureCounts.txt (collected)
     val type              // promoter | genebody

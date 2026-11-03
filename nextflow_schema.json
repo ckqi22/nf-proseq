@@ -1,0 +1,306 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "nf-proseq pipeline parameters",
+  "description": "PRO-seq analysis pipeline: QC, alignment, spike-in normalization, quantification, differential expression, Pol II coverage, metagene, pausing index and report.",
+  "type": "object",
+  "required": [
+    "project",
+    "reference",
+    "trimming",
+    "umi",
+    "rrna",
+    "threshold",
+    "pol2",
+    "tss",
+    "signal_table",
+    "metagene",
+    "spike",
+    "diff"
+  ],
+  "properties": {
+    "species_config": {
+      "type": "string",
+      "format": "file-path",
+      "exists": true,
+      "description": "species → build 映射的 INI 配置文件"
+    },
+    "information_config": {
+      "type": "string",
+      "format": "file-path",
+      "exists": true,
+      "description": "每个 build 的数据库 INI 配置文件"
+    },
+    "report_resources_dir": {
+      "type": "string",
+      "description": "报告图片/资源目录"
+    },
+    "report_config": {
+      "type": "string",
+      "description": "传给 Report.R 的 params.yml 路径"
+    },
+    "project": {
+      "type": "object",
+      "description": "项目信息与报告开关",
+      "required": [
+        "name",
+        "project_no",
+        "institute",
+        "sample_type",
+        "sample_number",
+        "sample_sheet",
+        "report"
+      ],
+      "properties": {
+        "name": { "type": "string", "description": "项目名称" },
+        "project_no": { "type": "string", "description": "项目编号" },
+        "institute": { "type": "string", "description": "单位/机构" },
+        "sample_type": { "type": "string", "description": "样本类型" },
+        "sample_number": { "type": "integer", "minimum": 1, "description": "样本数" },
+        "sample_sheet": {
+          "type": "string",
+          "format": "file-path",
+          "exists": true,
+          "description": "samplesheet.csv 路径"
+        },
+        "report": { "type": "boolean", "description": "是否打包报告" }
+      }
+    },
+    "reference": {
+      "type": "object",
+      "description": "参考基因组：species 映射或直接给 build",
+      "anyOf": [
+        { "required": ["species"] },
+        { "required": ["build"] }
+      ],
+      "properties": {
+        "species": { "type": "string", "description": "物种名（species_config 键）" },
+        "build": { "type": "string", "description": "构建名，覆盖 species 映射" },
+        "gtf": {
+          "anyOf": [
+            { "type": "string", "minLength": 1, "format": "file-path", "exists": true },
+            { "type": "string", "maxLength": 0 }
+          ],
+          "description": "直接指定 GTF（覆盖数据库）"
+        },
+        "fasta": {
+          "anyOf": [
+            { "type": "string", "minLength": 1, "format": "file-path", "exists": true },
+            { "type": "string", "maxLength": 0 }
+          ],
+          "description": "直接指定 genome FASTA（覆盖数据库）"
+        }
+      }
+    },
+    "trimming": {
+      "type": "object",
+      "description": "接头修剪与文库方向",
+      "required": ["r1_orientation"],
+      "properties": {
+        "r1_orientation": {
+          "type": "string",
+          "enum": ["forward", "reverse"],
+          "description": "samplesheet r1 列相对新生 RNA 的方向"
+        },
+        "adapter_r1": { "type": "string", "description": "R1/SE 3′ 接头序列（可选）" },
+        "adapter_r2": { "type": "string", "description": "R2 3′ 接头序列（可选，仅 PE）" }
+      }
+    },
+    "umi": {
+      "type": "object",
+      "description": "UMI 提取与去重",
+      "required": ["enabled", "location", "length"],
+      "properties": {
+        "enabled": { "type": "boolean", "description": "是否启用 UMI" },
+        "location": {
+          "type": "string",
+          "enum": ["read1", "read2", "per_read"],
+          "description": "UMI 位置"
+        },
+        "length": { "type": "integer", "minimum": 1, "maximum": 15, "description": "UMI 长度（bp）" }
+      }
+    },
+    "rrna": {
+      "type": "object",
+      "description": "rRNA 比对与去除",
+      "required": ["align", "remove"],
+      "properties": {
+        "align": { "type": "boolean", "description": "是否比对 rRNA" },
+        "remove": { "type": "boolean", "description": "是否去除命中 rRNA 的 reads" }
+      },
+      "if": {
+        "properties": { "remove": { "const": true } },
+        "required": ["remove"]
+      },
+      "then": {
+        "properties": {
+          "align": {
+            "const": true,
+            "errorMessage": "params.rrna.remove=true requires params.rrna.align=true"
+          }
+        }
+      }
+    },
+    "threshold": {
+      "type": "object",
+      "description": "质控阈值",
+      "required": [
+        "data_amount",
+        "data_percentage",
+        "duplicate_rate",
+        "q30_thres",
+        "mapping_rate",
+        "de_number"
+      ],
+      "properties": {
+        "data_amount": { "type": "string", "description": "双端数据量阈值（如 9.3G）" },
+        "data_percentage": { "type": "number", "minimum": 0, "maximum": 1, "description": "容许偏差比例" },
+        "duplicate_rate": { "type": "number", "minimum": 0, "maximum": 1, "description": "重复率阈值" },
+        "q30_thres": { "type": "number", "minimum": 0, "maximum": 1, "description": "Q30 碱基占比阈值" },
+        "mapping_rate": { "type": "number", "minimum": 0, "maximum": 1, "description": "比对率阈值" },
+        "de_number": { "type": "integer", "minimum": 0, "description": "差异基因数量阈值" }
+      }
+    },
+    "pol2": {
+      "type": "object",
+      "description": "Pol II 覆盖度轨道（PRO-seq / GRO-seq 共用）",
+      "required": ["signal_mode"],
+      "properties": {
+        "signal_mode": {
+          "type": "string",
+          "enum": ["single", "full", "both"],
+          "description": "轨道类型：single=单碱基信号端 / full=full-read / both=两者"
+        }
+      }
+    },
+    "tss": {
+      "type": "object",
+      "description": "TSS / 暂停指数参数",
+      "required": [
+        "upstream",
+        "downstream",
+        "genebody_offset",
+        "min_genebody_length",
+        "pi_pseudocount"
+      ],
+      "properties": {
+        "upstream": { "type": "integer", "minimum": 1, "description": "TSS 上游窗口（bp）" },
+        "downstream": { "type": "integer", "minimum": 1, "description": "TSS 下游窗口（bp）" },
+        "genebody_offset": { "type": "integer", "minimum": 1, "description": "基因体起始偏移（bp）" },
+        "min_genebody_length": { "type": "integer", "minimum": 1, "description": "最小 genebody 长度（bp）" },
+        "pi_pseudocount": { "type": "number", "exclusiveMinimum": 0, "description": "PI 伪计数" }
+      }
+    },
+    "signal_table": {
+      "type": "object",
+      "description": "逐碱基 Pol II 信号表阈值",
+      "required": ["active_frac", "peak_frac", "noise_quantile", "min_reps"],
+      "properties": {
+        "active_frac": { "type": "number", "minimum": 0, "maximum": 1, "description": "活跃转录本 genebody 密度下限" },
+        "peak_frac": { "type": "number", "minimum": 0, "maximum": 1, "description": "位点阈值（相对局部峰）" },
+        "noise_quantile": { "type": "number", "minimum": 0, "maximum": 1, "description": "噪声分位（0=关）" },
+        "min_reps": { "type": "integer", "minimum": 1, "description": "组内重复数下限" }
+      }
+    },
+    "metagene": {
+      "type": "object",
+      "description": "TSS metagene 窗口",
+      "required": [
+        "profile_upstream",
+        "profile_downstream",
+        "heatmap_upstream",
+        "heatmap_downstream",
+        "bin_size"
+      ],
+      "properties": {
+        "profile_upstream": { "type": "integer", "minimum": 1, "description": "profile TSS 上游（bp）" },
+        "profile_downstream": { "type": "integer", "minimum": 1, "description": "profile TSS 下游（bp）" },
+        "heatmap_upstream": { "type": "integer", "minimum": 1, "description": "heatmap TSS 上游（bp）" },
+        "heatmap_downstream": { "type": "integer", "minimum": 1, "description": "heatmap TSS 下游（bp）" },
+        "bin_size": { "type": "integer", "minimum": 1, "description": "bin 大小（bp）" }
+      }
+    },
+    "spike": {
+      "type": "object",
+      "description": "Spike-in 配置",
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean", "description": "spike-in 唯一开关" },
+        "build": { "type": "string", "description": "information_config 中的 spike section 名" },
+        "fasta": { "type": "string", "description": "直接指定 spike FASTA" },
+        "index": { "type": "string", "description": "预构建主+spike 合并 bowtie2 索引前缀" },
+        "chroms": { "type": "string", "description": "spike 染色体名单文件" }
+      },
+      "if": {
+        "properties": { "enabled": { "const": true } },
+        "required": ["enabled"]
+      },
+      "then": {
+        "anyOf": [
+          { "required": ["build"], "properties": { "build": { "minLength": 1 } } },
+          { "required": ["fasta"], "properties": { "fasta": { "minLength": 1 } } },
+          { "required": ["index"], "properties": { "index": { "minLength": 1 } } }
+        ],
+        "properties": {
+          "fasta": {
+            "anyOf": [
+              { "type": "string", "minLength": 1, "format": "file-path", "exists": true },
+              { "type": "string", "maxLength": 0 }
+            ]
+          },
+          "chroms": {
+            "anyOf": [
+              { "type": "string", "minLength": 1, "format": "file-path", "exists": true },
+              { "type": "string", "maxLength": 0 }
+            ]
+          }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "index": { "minLength": 1 } }, "required": ["index"] },
+            "then": { "properties": { "chroms": { "minLength": 1 } }, "required": ["chroms"] }
+          },
+          {
+            "if": { "properties": { "chroms": { "minLength": 1 } }, "required": ["chroms"] },
+            "then": { "properties": { "index": { "minLength": 1 } }, "required": ["index"] }
+          }
+        ]
+      }
+    },
+    "diff": {
+      "type": "object",
+      "description": "差异分析",
+      "required": ["tool"],
+      "properties": {
+        "tool": {
+          "type": "string",
+          "enum": ["deseq2", "edger"],
+          "description": "差异分析方法"
+        },
+        "compared_groups": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^,]+(?:, [^,]+){3}, ([Pp][Aa][Ii][Rr][Ee][Dd]|[Uu][Nn][Pp][Aa][Ii][Rr][Ee][Dd])$",
+            "errorMessage": "compared_groups 每项须为 'treatment, control, FC, P, paired|unpaired'"
+          },
+          "description": "比较组列表：treatment, control, FC, P, paired/unpaired"
+        }
+      }
+    }
+  },
+  "if": {
+    "properties": {
+      "project": {
+        "properties": { "report": { "const": true } },
+        "required": ["report"]
+      }
+    },
+    "required": ["project"]
+  },
+  "then": {
+    "properties": {
+      "report_config": { "format": "file-path", "exists": true },
+      "report_resources_dir": { "format": "directory-path", "exists": true }
+    }
+  }
+}

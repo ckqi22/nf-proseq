@@ -31,6 +31,8 @@ process BIGWIGAVERAGE {
           "bedGraphToBigWig minus.avg.bedGraph chrom.sizes ${minus_out}"
         : "cp ${minus_bws[0]} ${minus_out}"
     """
+    set -euo pipefail
+
     cut -f1,2 ${chrom_sizes} > chrom.sizes
     ${plus_cmd}
     ${minus_cmd}

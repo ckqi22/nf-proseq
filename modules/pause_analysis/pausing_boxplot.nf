@@ -1,7 +1,5 @@
-process pausing_boxplot {
-    tag "pausing_boxplot"
-
-    container "nf-proseq:1.0.0"
+process PAUSING_BOXPLOT {
+    tag "PAUSING_BOXPLOT"
 
     input:
     path pi_table          // PI table from pausing_index.R

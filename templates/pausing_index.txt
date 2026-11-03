@@ -1,0 +1,9 @@
+Legend:
+TranscriptID: Transcript identifier
+chr/start/end: Genomic coordinates from TSS-{tss_upstream} to TES (1-based, inclusive)
+strand: Transcript strand
+Length: Length of the coordinate span in bp (end - start + 1)
+Annotation: Gene name
+Pausing Index: Promoter read density divided by gene body read density (a pseudocount is added to both), density = reads / window length
+Promoter Reads(-{tss_upstream},{tss_downstream}): Signal reads in the promoter window [TSS-{tss_upstream}, TSS+{tss_downstream}]
+GeneBody Reads({genebody_offset},TES): Signal reads in the gene body window [TSS+{genebody_offset}, TES]

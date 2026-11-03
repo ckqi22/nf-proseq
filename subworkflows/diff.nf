@@ -2,7 +2,7 @@
 //
 // SUBWORKFLOW: diff
 // 基因体计数的差异分析。
-//   take/emit 契约与方法无关；方法由 params.diff.tool 选择（默认 edger / deseq2）；
+//   take/emit 契约与方法无关；方法由 params.diff.tool 选择（默认 deseq2 / edger）；
 //   下游 CHECKDE/图/enrich 均方法无关。
 //
 
@@ -20,18 +20,17 @@ workflow diff {
 
     main:
     // Build the differential config YAML (group + compared-groups). Shared by
-    // DESeq2 and a future edgeR method, so it lives here in the dispatch layer.
+    // DESeq2 and edgeR, so it lives here in the dispatch layer.
     config_yml = groups.map { g ->
         def lines = ["group:"]
         g.each { name, samples -> lines << "  ${name}: \"${samples.join(', ')}\"" }
         lines << "compared-groups:"
-        (params.diff?.compared_groups ?: []).each { e -> lines << "  - \"${e}\"" }
+        (params.diff.compared_groups ?: []).each { e -> lines << "  - \"${e}\"" }
         lines.join('\n')
     }
 
-    // Method dispatch — params.diff.tool: edger (default) | deseq2.
-    def method = params.diff?.tool ?: 'edger'
-    if (method == 'edger') {
+    // Method dispatch — params.diff.tool: deseq2 | edger（schema 必填）。
+    if (params.diff.tool == 'edger') {
         EDGER(genebody_matrix, config_yml, annotation)
         result_ch = EDGER.out.result
     } else {

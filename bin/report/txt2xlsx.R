@@ -1,15 +1,16 @@
 #!/usr/bin/env Rscript
 # ============================================================
-# TT-Seq 通用 txt -> xlsx 转换 (openxlsx) —— 唯一 xlsx 风格源
+# txt -> xlsx 转换 (openxlsx) —— 唯一 xlsx 风格源
 # 交付格式: 标题 + 注释 + 彩色表头（仿公司样式）+ 数字格式
 #   - 简单表 (read_statistics 等): 表头统一浅蓝 #ADD8E6
-#   - 表达谱 (.Count/.Corrected/.Fpkm/.Cpm/.Signal 分组): 多色表头
-#   - --group_by <列>: 按该列分 sheet（每个取值一个 sheet，该列不进 sheet）
+#   - 表达谱 (.Count/.Corrected/.Fpkm|.Rpkm/.Cpm/.Signal 分组): 多色表头
+#   - --group_by <列>: 按该列分 sheet（每个取值一个 sheet；普通模式该列不进 sheet，差异表模式保留）
 #   - --sort_by <列>: 按该列排序（如 Sample）
 #   - 自动数字格式：列名匹配 Ratio|Rate|Q30|percentage → 百分比；Reads|Bases → 千分位
 #   - --diff_dir + --diff_suffix: 差异表多文件合并模式
 #       （glob 目录下 *{diff_suffix} 文件，每个按 --group_by(Regulation) 拆 up/down sheet，
-#         sheet 名 = "{up|down}.{文件名去后缀}"，再用 --sheet_strip 去掉尾部 _ 段）
+#         sheet 名 = "{up|down}.{文件名去后缀}"，再用 --sheet_strip 去掉尾部 _ 段；
+#         Regulation 列保留在 sheet 中）
 # ============================================================
 suppressPackageStartupMessages({
   library(optparse)
@@ -30,7 +31,7 @@ option_list <- list(
   make_option(c("--sheet_strip"), type = "integer", default = 0, help = "sheet 名去掉文件名尾部 N 个 _ 段（差异表用）"),
   make_option(c("--fc"), type = "character", default = "", help = "差异表 FC 阈值（渲染 {fc} 占位）"),
   make_option(c("--p"),  type = "character", default = "", help = "差异表 P 阈值（渲染 {p} 占位）"),
-  make_option(c("--profile_file"), type = "character", default = "", help = "main_mapped 口径表达谱（normalize.R 产物），差异表按 gene_id 覆盖 .Fpkm/.Cpm")
+  make_option(c("--profile_file"), type = "character", default = "", help = "main_mapped 口径表达谱（normalize.R 产物），差异表按 gene_id 覆盖 .Fpkm|.Rpkm/.Cpm")
 )
 opt <- parse_args(OptionParser(option_list = option_list))
 
@@ -55,19 +56,24 @@ open_range <- function(idx) {     # "T~"（标注列起止未知，开放区间�
 }
 ranges_of <- function(cols) {
   count_idx <- which(grepl("\\.Count$", cols))
-  fpkm_idx  <- which(grepl("\\.Fpkm$", cols))
+  fpkm_idx  <- which(grepl("\\.(Fpkm|Rpkm)$", cols))
   cpm_idx   <- which(grepl("\\.Cpm$",  cols))
   last_sample <- max(c(count_idx, fpkm_idx, cpm_idx), 0)
   ann_idx <- if (last_sample < length(cols)) (last_sample + 1):length(cols) else integer(0)
   list(count = closed_range(count_idx), fpkm = closed_range(fpkm_idx),
        cpm = closed_range(cpm_idx), ann = open_range(ann_idx))
 }
-render_note <- function(note, cols, fc, p) {
+render_note <- function(note, cols, fc, p, expr_label = NULL) {
   r <- ranges_of(cols)
+  if (is.null(expr_label))
+    expr_label <- if (any(grepl("\\.Rpkm$", cols)) && !any(grepl("\\.Fpkm$", cols))) "RPKM" else "FPKM"
+  expr_desc <- if (expr_label == "RPKM") "Reads" else "Fragments"
   lines <- strsplit(note, "\n", fixed = TRUE)[[1]]
   lines <- gsub("{count_range}", r$count, lines, fixed = TRUE)
   lines <- gsub("{fpkm_range}",  r$fpkm,  lines, fixed = TRUE)
   lines <- gsub("{annotation_range}", r$ann, lines, fixed = TRUE)
+  lines <- gsub("{expr_label}", expr_label, lines, fixed = TRUE)
+  lines <- gsub("{expr_desc}",  expr_desc,  lines, fixed = TRUE)
   # .Cpm 行：数据无 .Cpm 列 → 整行删除；否则替换区间
   ci <- which(grepl("{cpm_range}", lines, fixed = TRUE))
   if (length(ci) == 1) {
@@ -98,7 +104,7 @@ read_df <- function(path) {
 group_of <- function(name) {
   if (grepl("\\.Corrected$", name)) "corrected"
   else if (grepl("\\.Count$",  name)) "count"
-  else if (grepl("\\.Fpkm$",    name)) "fpkm"
+  else if (grepl("\\.(Fpkm|Rpkm)$", name)) "fpkm"
   else if (grepl("\\.Signal$",  name)) "signal"
   else if (grepl("\\.Cpm$",     name)) "cpm"
   else "default"
@@ -150,6 +156,10 @@ write_sheet <- function(wb, sheet_name, sub, title, note) {
 
   # --- 表头 + 数据 ---
   header_row <- cur_row
+  if (header_row + nrow(sub) > 1048576) {
+    stop(sprintf("sheet '%s' needs %d rows, exceeding Excel's 1,048,576-row limit",
+                 sheet_name, header_row + nrow(sub)))
+  }
   writeData(wb, sheet_name, sub, startCol = 1, startRow = header_row, colNames = TRUE)
   for (j in seq_len(nc)) {
     addStyle(wb, sheet_name,
@@ -195,12 +205,17 @@ sort_df <- function(df) {
   df
 }
 
-# main_mapped 覆盖：差异表的 .Fpkm/.Cpm 是 colSums/edgeR lib.size 口径，按首列(gene_id)对齐后覆盖
+# main_mapped 覆盖：差异表的 .Fpkm/.Cpm 是 colSums/edgeR lib.size 口径，按首列(gene_id)对齐后覆盖。
+# 外部 DE 脚本固定输出 .Fpkm；SE 的 profile 是 .Rpkm，先同步差异表列名再覆盖。
 overlay_norm <- function(df, profile_df) {
   key <- colnames(df)[1]
   m <- match(df[[key]], profile_df[[key]])
   keep <- !is.na(m)
-  for (col in grep("\\.(Fpkm|Cpm)$", colnames(df), value = TRUE)) {
+  rpkm_profile <- any(grepl("\\.Rpkm$", colnames(profile_df))) &&
+                  !any(grepl("\\.Fpkm$", colnames(profile_df)))
+  if (rpkm_profile) colnames(df) <- sub("\\.Fpkm$", ".Rpkm", colnames(df))
+  for (col in grep("\\.(Fpkm|Rpkm|Cpm)$", colnames(df), value = TRUE)) {
+    if (!col %in% colnames(profile_df)) next
     df[[col]][keep] <- profile_df[[col]][m[keep]]
   }
   df
@@ -216,14 +231,17 @@ if (nzchar(opt$diff_dir)) {
   # main_mapped 口径表达谱（normalize.R 产物，必传），见 overlay_norm
   profile_df <- read_df(opt$profile_file)
 
-  first_cols <- colnames(read_df(files[1]))
-  out_cols <- first_cols[first_cols != gcol]
-  opt$note <- render_note(opt$note, out_cols, opt$fc, opt$p)
+  note_template <- opt$note
+  rpkm_profile <- any(grepl("\\.Rpkm$", colnames(profile_df))) &&
+                  !any(grepl("\\.Fpkm$", colnames(profile_df)))
+  expr_label <- if (rpkm_profile) "RPKM" else "FPKM"
   for (f in files) {
     df <- read_df(f)
     if (!(gcol %in% colnames(df))) stop("文件缺少 ", gcol, " 列: ", f)
     df <- overlay_norm(df, profile_df)
     df <- sort_df(df)
+    # 每个文件的列集合可能不同，注释里的列区间按该文件实际列计算
+    sheet_note <- render_note(note_template, colnames(df), opt$fc, opt$p, expr_label)
     filebase <- sub(suffix_re, "", basename(f))
     if (opt$sheet_strip > 0) {
       parts <- strsplit(filebase, "_", fixed = TRUE)[[1]]
@@ -236,15 +254,19 @@ if (nzchar(opt$diff_dir)) {
     for (g in gvals) {
       keep <- !is.na(df[[gcol]]) & df[[gcol]] == g
       sub <- df[keep, , drop = FALSE]
-      sub[[gcol]] <- NULL
       write_sheet(wb, sanitize_sheet(paste0(g, ".", filebase)), sub,
-                  paste0(opt$title, " - ", g), opt$note)
+                  paste0(opt$title, " - ", g), sheet_note)
     }
   }
   saveWorkbook(wb, opt$output, overwrite = TRUE)
   cat("已生成 xlsx: ", opt$output, " (", length(files), " 个文件合并)\n", sep = "")
 } else {
   df <- read_df(opt$input)
+  # Read_statistics 交付表不展示这两列；Overall_statistics 等其它表不受影响
+  if (basename(opt$input) == "read_statistics.txt") {
+    drop <- intersect(c("Raw Data Bases", "Duplication Rate"), colnames(df))
+    if (length(drop) > 0) df <- df[, setdiff(colnames(df), drop), drop = FALSE]
+  }
   df <- sort_df(df)
   out_cols <- if (nzchar(opt$group_by) && opt$group_by %in% colnames(df)) colnames(df)[colnames(df) != opt$group_by] else colnames(df)
   opt$note <- render_note(opt$note, out_cols, opt$fc, opt$p)

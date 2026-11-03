@@ -13,15 +13,16 @@
 //   6. Pol II active-site single-base distribution
 //   7. Metagene TSS profiles
 //   8. Pausing index
-//   9. Report packaging（Report.R 打包交付；params.report 开关，独立于差异分析）
+//   9. Report packaging（Report.R 打包交付；params.project.report 开关，独立于差异分析）
 //
 // ============================================================
 
+include { validateParameters          } from 'plugin/nf-schema'
+include { samplesheetToList           } from 'plugin/nf-schema'
 include { parse_config                } from './modules/parse_config.nf'
 include { prepare_genome              } from './subworkflows/prepare_genome.nf'
 include { preprocess                  } from './subworkflows/preprocess.nf'
 include { align_bowtie2               } from './subworkflows/align_bowtie2.nf'
-include { REMOVE_RRNA                 } from './modules/bowtie2/remove_rrna.nf'
 include { spikein                     } from './subworkflows/spikein.nf'
 include { quantification              } from './subworkflows/quantification.nf'
 include { diff                        } from './subworkflows/diff.nf'
@@ -37,28 +38,55 @@ include { report as report_package    } from './subworkflows/report.nf'
 workflow {
 
     main:
+    // nf-schema 启动期校验（nextflow_schema.json）；未识别参数直接报错
+    validateParameters()
+
+    // ========================================================================
+    // 参数归一化与启动校验
+    // ========================================================================
+    def trimming_cfg = params.trimming
+    def umi_cfg = [
+        enabled : params.umi.enabled,
+        location: params.umi.location,
+        length  : params.umi.length
+    ]
+    // spike 开关：spike.enabled 是唯一开关；关闭时忽略其余 spike.* 配置（warning）。
+    // 开启时 build / fasta / index 至少给一个；给 index 必须同时给 chroms。
+    def spike_sources = [params.spike.build, params.spike.fasta, params.spike.index]
+        .findAll { s -> s?.trim() }
+    if (!params.spike.enabled && spike_sources) {
+        log.warn "params.spike.enabled=false — ignoring spike.build / spike.fasta / spike.index / spike.chroms"
+    }
+
     // ========================================================================
     // Step 0: Parse genome configuration -> Read samplesheet
     // ========================================================================
-    parse_config_raw = parse_config()
-    
-    config_ch = parse_config_raw.map { cfg_file ->
-        def config = [:]
-        cfg_file.text.split('\n').each { line ->
-            def p = line.split(': ', 2)
-            if (p.size() >= 2) { config[p[0].trim()] = p[1].trim() }
+    config_ch = parse_config(file(params.species_config), file(params.information_config)).map { cfg_file ->
+        def lines  = cfg_file.readLines().findAll { line -> line.contains(':') }
+        def config = lines.collectEntries { line ->
+            def kv = line.split(':', 2)
+            [kv[0].trim(), kv[1].trim()]
         }
-        println "============================================"
-        println " PRO-seq pipeline — config parsed"
-        println " build           : ${config.build}"
-        println " genome_fasta    : ${config.genome_fasta}"
-        println " bowtie2_index   : ${config.bowtie2_index}"
-        println " gtf             : ${config.gtf}"
-        println " gene_annotation : ${config.gene_annotation}"
-        println " spike_fasta     : ${config.spike_fasta}"
-        println " spike_index     : ${config.spike_index}"
-        println " spike_chroms    : ${config.spike_chroms}"
-        println "============================================"
+        if (params.rrna.align && !config.rRNA_index) {
+            error "params.rrna.align=true requires 'rRNA_index' in information_config section '${config.build}' (got: '${config.rRNA_index ?: ''}')"
+        }
+        // ANNOTATE / profile_genebody 恒运行，gene_annotation 必传（与 diff 开关无关）。
+        if (!config.gene_annotation) {
+            error "'gene_annotation' is missing in information_config section '${config.build}'"
+        }
+        // chrom_sizes 直接取参考 FASTA 的 .fai（samtools faidx 产物，流程不生成），缺失时尽早报错
+        if (!file("${config.genome_fasta}.fai").exists()) {
+            error "reference FASTA index not found: ${config.genome_fasta}.fai — run 'samtools faidx ${config.genome_fasta}' first"
+        }
+        // spike.build 指向的 section 可能缺 genome_fasta；解析后必须能拿到 fasta 或预构建 index。
+        if (params.spike.enabled && !config.spike_fasta && !config.spike_index) {
+            error "params.spike.enabled=true but no spike fasta/index resolved (check spike.build / spike.fasta / spike.index)"
+        }
+        def kw = config.keySet().collect { k -> k.length() }.max()
+        log.info "============================================\n" +
+                 " PRO-seq pipeline — config parsed\n" +
+                 config.collect { k, v -> " ${k.padRight(kw)} : ${v}" }.join('\n') +
+                 "\n============================================"
         return config
     }
 
@@ -69,116 +97,135 @@ workflow {
     // ========================================================================
     // Read samplesheet
     // ========================================================================
-    read_ch = channel.fromPath(params.sample_sheet)
-        .splitCsv(header: true)
+    samples_list_ch = channel.fromList(
+            samplesheetToList(params.project.sample_sheet, "${projectDir}/assets/samplesheet_schema.json")
+        )
         .map { row ->
-            if (!row.sample) { error "samplesheet missing 'sample' column" }
-            if (!row.r1)     { error "samplesheet missing 'r1' column" }
+            def meta_in = row[0]
+            // 有 r2 列但单元格为空 -> ""；整列缺失 -> []；PE -> Path
+            def r2 = row.size() > 2 ? row[2] : null
+            def is_single_end = r2 == null ||
+                                (r2 instanceof List && r2.isEmpty()) ||
+                                r2.toString().trim() == ''
             def meta = [
-                sample:     row.sample,
-                group:      row.group ?: 'unknown',
-                single_end: row.r2 ? false : true
+                sample    : meta_in.sample,
+                group     : meta_in.group ?: 'unknown',
+                single_end: is_single_end
             ]
-            def reads = meta.single_end ? [row.r1] : [row.r1, row.r2]
+            def reads = is_single_end ? [row[1]] : [row[1], r2]
+            if (is_single_end && trimming_cfg.adapter_r2?.trim()) {
+                error "params.trimming.adapter_r2 is only valid for paired-end data (sample '${meta.sample}')"
+            }
+            if (umi_cfg.enabled && is_single_end && umi_cfg.location in ['read2', 'per_read']) {
+                error "params.umi.location='${umi_cfg.location}' requires paired-end data (sample '${meta.sample}')"
+            }
             [meta, reads]
         }
-
-    groups_config_ch = channel.fromPath(params.sample_sheet)
-        .splitCsv(header: true)
-        .map { row -> [row.group ?: 'unknown', row.sample] }
         .toList()
-        .map { pairs ->
+
+    read_ch = samples_list_ch
+        .map { rows ->
+            def se_samples = rows.findAll { r -> r[0].single_end }.collect { r -> r[0].sample }
+            def pe_samples = rows.findAll { r -> !r[0].single_end }.collect { r -> r[0].sample }
+            if (se_samples && pe_samples) {
+                error "samplesheet 不允许混合 SE/PE：SE=[${se_samples.join(', ')}]，PE=[${pe_samples.join(', ')}]"
+            }
+            rows
+        }
+        .flatMap { rows -> rows }
+        .combine(config_ch)
+        .map { meta, reads, config ->
+            def r1_orientation = config.r1_orientation
+            def sense          = meta.single_end && r1_orientation == 'forward'
+            if (sense) {
+                log.warn "sample '${meta.sample}': r1_orientation=forward + single-end → 信号取 R1 3' 端，精度依赖 3' 接头修剪。"
+            }
+            [meta + [
+                signal_read: meta.single_end ? 'R1' : (r1_orientation == 'forward' ? 'R2' : 'R1'),
+                signal_end:  sense ? '3' : '5'
+            ], reads]
+        }
+
+    // 信号表 note 用的活性位点端标签；混合 SE/PE 时排序去重，避免顺序漂移。
+    active_end_ch = read_ch
+        .map { meta, _reads -> meta.signal_end == '3' ? "3'-end" : "5'-end" }
+        .toSortedList()
+        .map { labels -> labels.unique().join(' / ') }
+
+    // 复用同一份 samplesheet 解析结果（不再二次读 CSV），按 group 收集样本名。
+    groups_config_ch = samples_list_ch
+        .map { rows ->
             def groups = [:]
-            pairs.each { group, sample ->
-                if (!groups.containsKey(group)) groups[group] = []
-                groups[group] << sample
+            rows.each { meta, _reads ->
+                if (!groups.containsKey(meta.group)) groups[meta.group] = []
+                groups[meta.group] << meta.sample
             }
             return groups
         }
 
     // ========================================================================
-    // Step 1: preprocess
-    // ========================================================================
-    preprocess(read_ch, params.adapter ?: 'I')
-
-    // ========================================================================
-    // Step 1b: 去 rRNA（opt-in，比对前）
-    //   bowtie2 比对 rRNA_index，只按 R1 判定，保留 R1 未比对 rRNA 的 reads；
-    //   remove_rrna=false 时直接用 trimmed reads。
+    // Step 1: preprocess（fastp + 可选 rRNA 比对/去除）
+    //   rrna.align=false：完全跳过 rRNA；
+    //   rrna.align=true, rrna.remove=false：只比对 rRNA，输出 summary/占比，reads 原样保留；
+    //   rrna.align=true, rrna.remove=true：比对后按 signal read（trimming.r1_orientation 派生）
+    //   丢弃命中 rRNA 的 reads；rrna.align=true 但该 build 未配 rRNA_index 时启动即报错。
     // ========================================================================
     rrna_index_ch = config_ch.map { it -> it.rRNA_index ?: '' }
                              .filter { s -> s.trim() }
                              .map { idx -> [[id: 'rrna'], file(idx).parent] }
 
-    if (params.remove_rrna) {
-        rrna_removed    = REMOVE_RRNA(preprocess.out.trimmed_reads, rrna_index_ch)
-        reads_for_align = rrna_removed.clean_reads
-        rrna_rate_ch    = rrna_removed.rrna_rate
-    } else {
-        reads_for_align = preprocess.out.trimmed_reads
-        rrna_rate_ch    = channel.empty()
-    }
+    preprocess(read_ch, trimming_cfg, umi_cfg, rrna_index_ch,
+               params.rrna.align, params.rrna.remove)
+    rrna_rate_ch    = preprocess.out.rrna_rate
+    rrna_summary_ch = preprocess.out.rrna_summary
 
     // ========================================================================
     // Step 2: alignment
     // ========================================================================
-    spike_enabled = params.spike_genome?.trim() || params.spike_fasta?.trim() || params.spike_index?.trim()
+    // spike_chroms 名单透传给 EXTRACT_SIGNAL_READ：开 spike 时按名单剔 spike 染色体出纯主 signal_bam；
+    // 关 spike 时空 List 占位（EXTRACT_SIGNAL_READ 不剔）。
+    spike_chroms_for_align = params.spike.enabled
+        ? prepare_genome.out.spike_chroms.map { f -> [f] }
+        : channel.value([])
 
-    // spike_chroms 名单透传给 EXTRACT_R1：开 spike 时按名单剔 spike 染色体出纯主 r1_bam；
-    // 关 spike 时空串占位（EXTRACT_R1 不剔，SE 走 cp 快路径）。
-    spike_chroms_for_align = spike_enabled
-        ? prepare_genome.out.spike_chroms.map { it -> it.toString() }
-        : channel.value('')
-
-    align_bowtie2(reads_for_align, prepare_genome.out.index, prepare_genome.out.fasta, spike_chroms_for_align)
+    align_bowtie2(preprocess.out.alignment_reads, prepare_genome.out.index, spike_chroms_for_align, umi_cfg)
 
     // ========================================================================
-    // Spike-in（条件分支）：spike_enabled 时统计 spike reads，spike_count 并入 meta 供缩放；
-    // 未配置时按库大小 CPM。total_mapped（read1 mapped，含 spike）恒并入 meta，供 spike 占比质控；
-    // main_mapped（read1 mapped，纯主，EXTRACT_R1 剔 spike 后）供算 scale_cpm。
+    // Spike-in / signal read 计数：EXTRACT_SIGNAL_READ 一次流式扫描产出 signal.bam + .bai + 三列计数
+    //   total_mapped（含 spike）、main_mapped（纯主，CPM 分母）、spike_mapped（= total - main，仅开 spike 时并入）。
+    // 计数写入 meta 后，signal_bam_bai_ch 同时供 quantification、pol2_count、spikein 使用；
+    // 只有 pol2_count（bamCoverage）需要 .bai，quantification/spikein 用派生的 (meta, bam)。
     // ========================================================================
-
-    // 计数文件 → 整数通道（total_mapped / main_mapped 恒有；spike_count 仅开 spike 时有）
-    def to_int = { m, f -> [m, f.text.trim().toInteger()] }
-
-    total_mapped_ch = align_bowtie2.out.total_mapped.map(to_int)
-    main_mapped_ch  = align_bowtie2.out.main_mapped.map(to_int)
-
-    if (spike_enabled) {
-        spike = spikein(align_bowtie2.out.bam_bai, prepare_genome.out.spike_chroms, align_bowtie2.out.total_mapped)
-        spike_count_ch = spike.counts.map(to_int)
-        spike_factors_ch = spike.factors                          // path(spikein_scale_factors.tsv)
-        spike_factors_out = spike.factors
-    } else {
-        spike_count_ch = channel.empty()
-        spike_factors_ch = channel.value([])                      // 空 list → NORMALIZE 判空（不加 --spike_factors）
-        spike_factors_out = channel.empty()
-    }
-
-    // join 都在「原始 meta」上做（join by:[0] 比较整个 meta，先写任何额外 key 会失配）。
-    // spike 关时 spike_count_ch 空，remainder:true 左外连 → sc=null，不并入 spike_count。
-    // main_mapped 由 EXTRACT_R1 直接产出（纯主，已剔 spike），不再 tm - sc 反推。
-    bam_for_pol2 = align_bowtie2.out.r1_bam
-        .join(total_mapped_ch, by: [0])
-        .join(spike_count_ch, by: [0], remainder: true)
-        .join(main_mapped_ch, by: [0])
-        .map { meta, r1_bam, tm, sc, mm ->
-            def extra = [total_mapped: tm, main_mapped: mm]
-            if (sc != null) extra.spike_count = sc
-            [meta + extra, r1_bam]
+    signal_bam_bai_ch = align_bowtie2.out.signal_bam_bai
+        .join(align_bowtie2.out.signal_counts, by: [0])
+        .map { meta, signal_bam, bai, counts ->
+            def counts_columns = counts.text.trim().split(/\t/)
+            def extra = [total_mapped: counts_columns[0].toInteger(),
+                         main_mapped:  counts_columns[1].toInteger()]
+            if (params.spike.enabled) extra.spike_mapped = counts_columns[2].toInteger()
+            [meta + extra, signal_bam, bai]
         }
+
+    if (params.spike.enabled) {
+        spike_factors_ch = spikein(signal_bam_bai_ch.map { meta, _bam, _bai ->
+            [meta.sample, meta.spike_mapped, meta.total_mapped]
+        })   // path(spikein_scale_factors.tsv)；单 emit → 调用结果即该通道
+    } else {
+        spike_factors_ch = channel.value([])   // 空 list → NORMALIZE 判空（不加 --spike_factors）；publish 侧 filter 掉
+    }
 
     // ========================================================================
     // Step 3: quantification (per-sample featureCounts -> merged gene body matrix)
     // ========================================================================
-    quantification(align_bowtie2.out.r1_bam, prepare_genome.out.genebody_union_saf)
+    quantification(signal_bam_bai_ch.map { meta, signal_bam, _bai -> [meta, signal_bam] },
+                   prepare_genome.out.genebody_union_saf)
     
     // ========================================================================
     // Step 4: Differential expression (DESeq2 on gene body counts)
     // ========================================================================
-    annotation_ch = config_ch.map { it -> it.gene_annotation ?: '' }
+    annotation_ch = config_ch.map { cfg -> cfg.gene_annotation }
 
-    if (params.diff?.compared_groups) {
+    if (params.diff.compared_groups) {
         diff(quantification.out.genebody_matrix, groups_config_ch, annotation_ch)
         diff_result_ch    = diff.out.result
         checkde_result_ch = diff.out.checkde_result
@@ -194,7 +241,7 @@ workflow {
     // ========================================================================
     // Step 5: Enrichment analysis
     // ========================================================================
-    if (params.diff?.compared_groups) {
+    if (params.diff.compared_groups) {
         enrich(diff.out.passed)
         enrich_result_ch = enrich.out.gokegg_result.mix(enrich.out.gsea_result)
     } else {
@@ -205,10 +252,15 @@ workflow {
     // Step 6: Pol II active-site single-base distribution
     //   (produces per-base bedGraph/bigWig + single-base promoter/genebody matrices for PI)
     // ========================================================================
-    pol2_count(bam_for_pol2, prepare_genome.out.promoter_bed, prepare_genome.out.genebody_bed, prepare_genome.out.tx2gene)
+    pol2_count(signal_bam_bai_ch, prepare_genome.out.promoter_bed, prepare_genome.out.genebody_bed,
+               prepare_genome.out.tx2gene, params.pol2.signal_mode)
 
     // Step 6b: 生成带注释 + 原始 count + 标准化值的 profile 表
-    methods = 'cpm,fpkm'
+    // samplesheet 不混合 SE/PE → 取首个样本即可：SE 用 RPKM，PE 用 FPKM。
+    // 两者公式相同、数值相同，仅列名/报告文字随建库类型变化。
+    methods = read_ch
+        .map { meta, _reads -> meta.single_end ? 'cpm,rpkm' : 'cpm,fpkm' }
+        .first()
     profile_genebody(quantification.out.genebody_matrix, annotation_ch, methods, 'genebody', spike_factors_ch,
                      align_bowtie2.out.main_mapped.map { _m, f -> f }.collect())
 
@@ -216,16 +268,15 @@ workflow {
     // Step 7: TSS Metagene profiles（deepTools：每样本 profile + heatmap；
     //   组图按 samplesheet 的 group 列，仅 ≥2 样本的显式分组；'unknown'/单样本组不出组图）
     // ========================================================================
-    // signal_mode：single=单碱基活性位点端(reverse 库=R1 5'端 / forward 库=R1 3'端，见 params.strandedness)
+    // signal_mode：single=单碱基活性位点端（末端由 trimming.r1_orientation + single_end 派生，见 read_ch）
     //              full=full read 全长覆盖度
     //              both=两者都算(对比用)
-    signal_mode = (params.signal_mode?.trim() ?: 'single')
 
     // 下游 metagene/metagene_group 的分析 bigWig：归一化优先 spike（开 spike 用 _spike，否则 _cpm），
-    // signal_type 取 full/single（both 落单碱基）。spike_enabled 是 main 作用域布尔（上方已算，非 channel）。
-    metagene_bw = (signal_mode == 'full')
-        ? (spike_enabled ? pol2_count.out.bigwig_full_spike : pol2_count.out.bigwig_full_cpm)
-        : (spike_enabled ? pol2_count.out.bigwig_spike      : pol2_count.out.bigwig_cpm)
+    // signal_type 取 full/single（both 落单碱基）。
+    metagene_bw = (params.pol2.signal_mode == 'full')
+        ? (params.spike.enabled ? pol2_count.out.bigwig_full_spike : pol2_count.out.bigwig_full_cpm)
+        : (params.spike.enabled ? pol2_count.out.bigwig_spike      : pol2_count.out.bigwig_cpm)
     metagene(metagene_bw, prepare_genome.out.tss_bed)
     metagene_group(metagene_bw, prepare_genome.out.tss_bed, prepare_genome.out.chrom_sizes)
 
@@ -244,12 +295,18 @@ workflow {
     // Step 9: 逐碱基 Pol II 活性位点信号表（活跃基因 pause 窗口，raw + 归一化双轨）
     //   manifest 6 列：group \t sample \t plus_raw \t minus_raw \t plus_norm \t minus_norm（bigWig basename）
     //   归一化轨：开 spike 用 spike 版，否则 CPM（与 metagene_bw 同口径）；raw 轨恒为单碱基原始计数。
-    //   需单碱基活性位点端信号（signal_mode=single/both；末端由 params.strandedness 决定：reverse→5'端 / forward→3'端）；
-    //   full 模式无单碱基 bigWig，跳过。
+    //   需单碱基活性位点端信号（signal_mode=single/both；末端由 trimming.r1_orientation + single_end 派生：
+    //   reverse→5'端；forward+PE→R2 5'端；forward+SE→R1 3'端）；full 模式无单碱基 bigWig，跳过。
     // ========================================================================
-    if (signal_mode != 'full') {
-        norm_bigwig   = spike_enabled ? pol2_count.out.bigwig_spike : pol2_count.out.bigwig_cpm
-        raw_norm_bigwig = pol2_count.out.bigwig.join(norm_bigwig, by: [0])
+    if (params.pol2.signal_mode != 'full') {
+        norm_bigwig   = params.spike.enabled ? pol2_count.out.bigwig_spike : pol2_count.out.bigwig_cpm
+        // raw bigWig 不带 signal_track、归一化 bigWig 带，meta 不同 → 按样本名 join。
+        raw_norm_bigwig = pol2_count.out.bigwig
+            .map { meta, plus, minus -> [meta.sample, meta, plus, minus] }
+            .join(norm_bigwig.map { meta, plus, minus -> [meta.sample, plus, minus] }, by: [0])
+            .map { _sample, meta, plus_raw, minus_raw, plus_norm, minus_norm ->
+                [meta, plus_raw, minus_raw, plus_norm, minus_norm]
+            }
 
         manifest = raw_norm_bigwig
             .map { meta, plus_raw, minus_raw, plus_norm, minus_norm -> [meta.group, meta.sample, plus_raw.name, minus_raw.name, plus_norm.name, minus_norm.name].join('\t') }
@@ -269,7 +326,7 @@ workflow {
             pol2_count.out.promoter_matrix,
             pol2_count.out.genebody_matrix,
             annotation_ch,
-            params.strandedness?.trim() ?: 'reverse'
+            active_end_ch
         )
         signal_table_ch = SIGNAL_TABLE.out.signal_table
         signal_table_note_ch = SIGNAL_TABLE.out.note
@@ -280,10 +337,10 @@ workflow {
 
 
     // ========================================================================
-    // Step 10: 报告打包（params.report 独立开关；与 compared_groups 无关，
+    // Step 10: 报告打包（params.project.report 独立开关；与 compared_groups 无关，
     //         无差异分析也打包，diff/enrich/plot 相关章节由 Report.R [skip]）
     // ========================================================================
-    if (params.report) {
+    if (params.project.report) {
         report_package(
             preprocess.out.statistics,
             align_bowtie2.out.alignRate,
@@ -292,8 +349,9 @@ workflow {
             profile_genebody.out.annotated,
             enrich_result_ch,
             de_plot_ch,
-            tss_metagene_plot_all.mix(tss_metagene_matrix_all),
-            metagene_group.out.plot,
+            // Report.R 只读 profile 图（逐样本 + 组级）与组级 heatmap，不 stage 矩阵/逐样本热图
+            metagene.out.profile_plot.mix(metagene_group.out.profile_plot),
+            metagene_group.out.heatmap_plot,
             signal_table_ch,
             signal_table_note_ch,
             pause_analysis.out.pi_all,
@@ -301,8 +359,8 @@ workflow {
             prepare_genome.out.genebody_bed.map { _name, file -> file },
             annotation_ch,
             file(params.report_config),
-            file(params.sample_sheet),
-            parse_config_raw
+            file(params.project.sample_sheet),
+            parse_config.out.info
         )
         report_ch = report_package.out.report
     } else {
@@ -315,129 +373,80 @@ workflow {
     // Publish results to output directories
     // ========================================================================
     publish:
-    info                = parse_config.out.info
-    promoter_bed        = prepare_genome.out.promoter_bed.map { _name, file -> file }
-    genebody_bed        = prepare_genome.out.genebody_bed.map { _name, file -> file }
-    genebody_union_saf  = prepare_genome.out.genebody_union_saf.map { _name, file -> file }
-    tss_bed             = prepare_genome.out.tss_bed
-    chrom_sizes         = prepare_genome.out.chrom_sizes
-    spike_chroms        = prepare_genome.out.spike_chroms
+    // 按交付目录合并通道：11 个目录各一个通道，来源与旧 publish 逐字一致（空通道照旧不产文件）。
+    info_out = parse_config.out.info
+        .mix(prepare_genome.out.promoter_bed.map { _name, file -> file },
+             prepare_genome.out.genebody_bed.map { _name, file -> file },
+             prepare_genome.out.genebody_union_saf.map { _name, file -> file },
+             prepare_genome.out.tss_bed,
+             prepare_genome.out.chrom_sizes,
+             prepare_genome.out.spike_chroms)
 
-    fastqc_raw_zip      = preprocess.out.fastqc_raw_zip.map { _meta, file -> file }
-    fastqc_raw_html     = preprocess.out.fastqc_raw_html.map { _meta, file -> file }
-    fastqc_trimmed_zip  = preprocess.out.fastqc_trimmed_zip.map { _meta, file -> file }
-    fastqc_trimmed_html = preprocess.out.fastqc_trimmed_html.map { _meta, file -> file }
-    fastp_json          = preprocess.out.fastp_json.map { _meta, file -> file }
-    fastp_html          = preprocess.out.fastp_html
-    fastp_log           = preprocess.out.fastp_log
-    trimmed_reads       = preprocess.out.trimmed_reads.map { _meta, file -> file }
-    base_quality_plot   = preprocess.out.base_quality_plot
-    statistics          = preprocess.out.statistics
+    fastqc_out = preprocess.out.fastqc_raw_zip.map { _meta, file -> file }
+        .mix(preprocess.out.fastqc_raw_html.map { _meta, file -> file },
+             preprocess.out.fastqc_trimmed_zip.map { _meta, file -> file },
+             preprocess.out.fastqc_trimmed_html.map { _meta, file -> file })
 
-    bam                 = align_bowtie2.out.bam.map { _meta, file -> file }
-    bai                 = align_bowtie2.out.bai.map { _meta, file -> file }
-    unmapped_bam        = align_bowtie2.out.unmapped_bam.map { _meta, file -> file }
-    alignRate           = align_bowtie2.out.alignRate.map { _meta, file -> file }
-    rrna_rate           = rrna_rate_ch.map { _meta, file -> file }
+    data_qc_out = preprocess.out.fastp_json.map { _meta, file -> file }
+        .mix(preprocess.out.fastp_html,
+             preprocess.out.fastp_log,
+             preprocess.out.trimmed_reads.map { _meta, file -> file },
+             preprocess.out.base_quality_plot,
+             preprocess.out.statistics)
 
-    promoter_pol2_counts    = pol2_count.out.promoter_counts.map { _meta, file -> file }
-    genebody_pol2_counts    = pol2_count.out.genebody_counts.map { _meta, file -> file }
-    genebody_counts         = quantification.out.genebody_counts
-    promoter_pol2_matrix    = pol2_count.out.promoter_matrix
-    genebody_pol2_matrix    = pol2_count.out.genebody_matrix
-    genebody_matrix         = quantification.out.genebody_matrix
+    alignment_out = align_bowtie2.out.bam.map { _meta, file -> file }
+        .mix(align_bowtie2.out.bai.map { _meta, file -> file },
+             align_bowtie2.out.dedup_bam.map { _meta, file -> file },
+             align_bowtie2.out.dedup_bai.map { _meta, file -> file },
+             align_bowtie2.out.dedup_log.map { _meta, file -> file },
+             align_bowtie2.out.unmapped_bam.map { _meta, file -> file },
+             align_bowtie2.out.alignRate.map { _meta, file -> file },
+             rrna_rate_ch.map { _meta, file -> file },
+             rrna_summary_ch.map { _meta, file -> file })
 
-    diff_result         = diff_result_ch
-    checkde_result      = checkde_result_ch
-    de_plot             = de_plot_ch
-    pca_plot            = pca_plot_ch
+    quantification_out = pol2_count.out.promoter_counts.map { _meta, file -> file }
+        .mix(pol2_count.out.genebody_counts.map { _meta, file -> file },
+             quantification.out.genebody_counts,
+             pol2_count.out.promoter_matrix,
+             pol2_count.out.genebody_matrix,
+             quantification.out.genebody_matrix,
+             profile_genebody.out.annotated,
+             spike_factors_ch.filter { files -> files })   // 关 spike 时通道值是空 list，过滤后不 publish
 
-    enrich_result       = enrich_result_ch
+    diff_out   = diff_result_ch.mix(checkde_result_ch, de_plot_ch, pca_plot_ch)
+    enrich_out = enrich_result_ch
 
-    coverage_bw             = pol2_count.out.bigwig.map { _meta, plus, minus -> [plus, minus] }
-    coverage_bw_cpm         = pol2_count.out.bigwig_cpm.map { _meta, plus, minus -> [plus, minus] }
-    coverage_bw_spike       = pol2_count.out.bigwig_spike.map { _meta, plus, minus -> [plus, minus] }
-    coverage_full_bw        = pol2_count.out.bigwig_full.map { _meta, plus, minus -> [plus, minus] }
-    coverage_full_bw_cpm    = pol2_count.out.bigwig_full_cpm.map { _meta, plus, minus -> [plus, minus] }
-    coverage_full_bw_spike  = pol2_count.out.bigwig_full_spike.map { _meta, plus, minus -> [plus, minus] }
-    pol2_signal_table       = signal_table_ch
-    genebody_profile        = profile_genebody.out.annotated
+    pol2_coverage_out = pol2_count.out.bigwig.map { _meta, plus, minus -> [plus, minus] }
+        .mix(pol2_count.out.bigwig_cpm.map        { _meta, plus, minus -> [plus, minus] },
+             pol2_count.out.bigwig_spike.map      { _meta, plus, minus -> [plus, minus] },
+             pol2_count.out.bigwig_full.map       { _meta, plus, minus -> [plus, minus] },
+             pol2_count.out.bigwig_full_cpm.map   { _meta, plus, minus -> [plus, minus] },
+             pol2_count.out.bigwig_full_spike.map { _meta, plus, minus -> [plus, minus] },
+             metagene_group.out.avg_bigwig.map    { _meta, plus, minus -> [plus, minus] },
+             signal_table_ch)
 
-    spike_factors               = spike_factors_out
-    metagene_plot               = tss_metagene_plot_all
-    metagene_matrix             = tss_metagene_matrix_all
-    group_bw                    = metagene_group.out.avg_bigwig
-    metagene_combined_plot      = metagene.out.combined_plot.mix(metagene_group.out.combined_plot)
-    metagene_combined_matrix    = metagene.out.combined_matrix.mix(metagene_group.out.combined_matrix)
+    tss_metagene_out = tss_metagene_plot_all
+        .mix(tss_metagene_matrix_all,
+             metagene.out.combined_plot.mix(metagene_group.out.combined_plot),
+             metagene.out.combined_matrix.mix(metagene_group.out.combined_matrix))
 
-    pi_all      = pause_analysis.out.pi_all
-    pi_boxplot  = pause_analysis.out.pi_boxplot
-
-    report      = report_ch
+    pausing_out = pause_analysis.out.pi_all.mix(pause_analysis.out.pi_boxplot)
+    report_out  = report_ch
 }
 
 // ------------------------------------------------------------------
 // Output directive
 // ------------------------------------------------------------------
 output {
-    info                { path "01.Info/" }
-    promoter_bed        { path "01.Info/" }
-    genebody_bed        { path "01.Info/" }
-    genebody_union_saf  { path "01.Info/" }
-    tss_bed             { path "01.Info/" }
-    chrom_sizes         { path "01.Info/" }
-    spike_chroms        { path "01.Info/" }
-
-    fastqc_raw_zip      { path "02.Fastqc/" }
-    fastqc_raw_html     { path "02.Fastqc/" }
-    fastqc_trimmed_zip  { path "02.Fastqc/" }
-    fastqc_trimmed_html { path "02.Fastqc/" }
-
-    fastp_json          { path "03.Data_QC/" }
-    fastp_html          { path "03.Data_QC/" }
-    fastp_log           { path "03.Data_QC/" }
-    trimmed_reads       { path "03.Data_QC/" }
-    base_quality_plot   { path "03.Data_QC/" }
-    statistics          { path "03.Data_QC/" }
-
-    bam                 { path "04.Alignment/" }
-    bai                 { path "04.Alignment/" }
-    unmapped_bam        { path "04.Alignment/" }
-    alignRate           { path "04.Alignment/" }
-    rrna_rate           { path "04.Alignment/" }
-
-    promoter_pol2_counts    { path "05.Quantification/" }
-    genebody_pol2_counts    { path "05.Quantification/" }
-    genebody_counts         { path "05.Quantification/" }
-    promoter_pol2_matrix    { path "05.Quantification/" }
-    genebody_pol2_matrix    { path "05.Quantification/" }
-    genebody_matrix         { path "05.Quantification/" }
-    genebody_profile        { path "05.Quantification/" }
-    spike_factors           { path "05.Quantification/" }
-
-    diff_result     { path "06.Differential_Expression/" }
-    checkde_result  { path "06.Differential_Expression/" }
-    de_plot         { path "06.Differential_Expression/" }
-    pca_plot        { path "06.Differential_Expression/" }
-
-    enrich_result   { path "07.Enrich/" }
-
-    coverage_bw             { path "08.Pol2_coverage/" }
-    coverage_bw_cpm         { path "08.Pol2_coverage/" }
-    coverage_bw_spike       { path "08.Pol2_coverage/" }
-    coverage_full_bw        { path "08.Pol2_coverage/" }
-    coverage_full_bw_cpm    { path "08.Pol2_coverage/" }
-    coverage_full_bw_spike  { path "08.Pol2_coverage/" }
-    group_bw                { path "08.Pol2_coverage/" }
-    pol2_signal_table       { path "08.Pol2_coverage/" }
-
-    metagene_plot               { path "09.TSS_Metagene/" }
-    metagene_matrix             { path "09.TSS_Metagene/" }
-    metagene_combined_plot      { path "09.TSS_Metagene/" }
-    metagene_combined_matrix    { path "09.TSS_Metagene/" }
-
-    pi_all      { path "10.Pausing_Index/" }
-    pi_boxplot  { path "10.Pausing_Index/" }
-
-    report  { path "11.Report/" }
+    info_out           { path "01.Info/" }
+    fastqc_out         { path "02.Fastqc/" }
+    data_qc_out        { path "03.Data_QC/" }
+    alignment_out      { path "04.Alignment/" }
+    quantification_out { path "05.Quantification/" }
+    diff_out           { path "06.Differential_Expression/" }
+    enrich_out         { path "07.Enrich/" }
+    pol2_coverage_out  { path "08.Pol2_coverage/" }
+    tss_metagene_out   { path "09.TSS_Metagene/" }
+    pausing_out        { path "10.Pausing_Index/" }
+    report_out         { path "11.Report/" }
 }

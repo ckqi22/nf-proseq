@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "nf-proseq samplesheet schema",
+  "type": "array",
+  "minItems": 1,
+  "items": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string", "meta": ["id"] },
+      "sample": {
+        "type": "string",
+        "meta": ["sample"],
+        "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+        "not": { "anyOf": [
+          { "pattern": "^[0-9]+(\\.[0-9]*)?([eE][-+]?[0-9]+)?$" },
+          { "enum": ["Length", "gene_id", "transcript_id"] }
+        ] },
+        "errorMessage": "sample 仅允许字母/数字/下划线/点/连字符，首字符不能是 . 或 -；不能是数字形式（如 1、1.5、1e3），也不能是保留名 Length/gene_id/transcript_id"
+      },
+      "group": {
+        "type": "string",
+        "meta": ["group"],
+        "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+        "not": { "enum": ["unknown", "all_groups"] },
+        "errorMessage": "group 仅允许字母/数字/下划线/点/连字符，且不能是保留名 unknown/all_groups"
+      },
+      "r1": {
+        "type": "string",
+        "minLength": 1,
+        "format": "file-path",
+        "exists": true,
+        "errorMessage": "r1 必须是存在的文件路径（相对路径按启动目录解析）"
+      },
+      "r2": {
+        "anyOf": [
+          { "type": "string", "minLength": 1, "format": "file-path", "exists": true },
+          { "type": "string", "pattern": "^\\s*$" }
+        ],
+        "errorMessage": "r2 必须为空（单端）或存在的文件路径"
+      }
+    },
+    "required": ["sample", "r1"]
+  },
+  "uniqueEntries": ["sample"]
+}

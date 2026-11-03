@@ -10,7 +10,7 @@ process OVERALL_STAT {
 
     script:
     """
-    ${params.r} ${projectDir}/bin/report/overall_statistics.R \\
+    Rscript ${projectDir}/bin/report/overall_statistics.R \\
         --read_statistics ${read_statistics} \\
         --bowtie2_summary_dir . \\
         --output overall_statistics.txt

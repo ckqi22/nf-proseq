@@ -1,66 +1,86 @@
 process BAMCOVERAGE {
-    tag "${meta.sample}"
+    tag "${meta.sample}_${signal}"
 
     input:
-    tuple val(meta), path(bam)
+    tuple val(meta), path(bam), path(bai)
+    val signal   // 'single'（活性位点端单碱基，末端由 meta.signal_end 决定）| 'full'（全长覆盖度）——文件名前缀直接取该值
 
     output:
-    tuple val(meta), path("${meta.sample}_plus.bedgraph"), path("${meta.sample}_minus.bedgraph"), emit: bedgraph
-    tuple val(meta), path("${meta.sample}_plus.bigWig"), path("${meta.sample}_minus.bigWig"), emit: bigwig
-    tuple val(meta), path("${meta.sample}_plus_cpm.bedgraph"), path("${meta.sample}_minus_cpm.bedgraph"), emit: bedgraph_cpm
-    tuple val(meta), path("${meta.sample}_plus_cpm.bigWig"), path("${meta.sample}_minus_cpm.bigWig"), emit: bigwig_cpm
-    tuple val(meta), path("${meta.sample}_full_plus_cpm.bigWig"), path("${meta.sample}_full_minus_cpm.bigWig"), emit: bigwig_coverage_cpm
-    tuple val(meta), path("${meta.sample}_full_plus.bigWig"), path("${meta.sample}_full_minus.bigWig"), emit: bigwig_full
+    tuple val(meta), path("${meta.sample}_${signal}_plus.bedgraph"),      path("${meta.sample}_${signal}_minus.bedgraph"),      emit: bedgraph
+    tuple val(meta), path("${meta.sample}_${signal}_plus.bigWig"),        path("${meta.sample}_${signal}_minus.bigWig"),        emit: bigwig
+    tuple val(meta), path("${meta.sample}_${signal}_plus_cpm.bedgraph"),  path("${meta.sample}_${signal}_minus_cpm.bedgraph"),  emit: bedgraph_cpm
+    tuple val(meta), path("${meta.sample}_${signal}_plus_cpm.bigWig"),    path("${meta.sample}_${signal}_minus_cpm.bigWig"),    emit: bigwig_cpm
+    tuple val(meta), path("${meta.sample}_${signal}_plus_spike.bigWig"),  path("${meta.sample}_${signal}_minus_spike.bigWig"),  emit: bigwig_spike, optional: true
 
     script:
-    // =========================================================================
-    // 链向与端向（gene-strand 约定）
-    // -------------------------------------------------------------------------
-    // 链向由 params.strandedness 决定（与 genomecov.nf 同一约定，此模块未接线，启用时需同步）：
-    //   reverse（默认，标准 PRO-seq 建库，R1 antisense）：+ 基因信号落在反向比对 read 的 5'。
-    //   forward（R1 sense）：+ 基因信号落在正向比对 read 的 3' 端（bamCoverage 无 -3 等价，启用时需另行处理）。
-    // gene-strand 命名（按基因链，reverse 模式）：
-    //   _plus  = + 链基因信号（reverse，-strand -） => 正值
-    //   _minus = - 链基因信号（forward，-strand +） => 取负（-scale -1）
-    // 两轨一正一负，加载进 IGV 即 gene-strand signed 视图（同官方 TrackTx/Mahat）。
-    // 计数时按基因链取对应轨（singlebase_count），负值轨取负回正。
-    // 输入 bam 已是 read1 单端化 BAM（align_bowtie2 的 EXTRACT_R1 产出；SE=原 bam 拷贝），
-    // 此处不再自行抽 read1。
-    // The input bedGraph file must be sorted
-    // CPM scale 由 pol2_count 依据 denom（spike_count || total_mapped）算好，经 meta.scale_cpm 传入
-    // （此模块未接线；启用时用 --scaleFactor ${meta.scale_cpm}）。
-
+    // 链向/端向（gene-strand 约定）：
+    //   signal_end='5'（reverse，或 forward+PE 的 R2）→ + 基因取反向 read 5' 端：--Offset 1 + --filterRNAstrand forward
+    //   signal_end='3'（仅 forward+SE 的 R1）→ + 基因取正向 read 3' 端：--Offset -1 + --filterRNAstrand reverse
+    //   full 不传 --Offset；deeptools 负 Offset 按 read 方向取末端（reverse read 先反转坐标再取末位），故 -1 即 read 3' 端。
+    // 归一化 scale 由 pol2_count 写入 meta：meta.scale_cpm = 1e6/main_mapped；meta.scale_spike = 1e6/spike_count（未开 spike 为 null）。
+    // chrom.sizes 由 signal BAM 全部 @SQ 生成；bedGraph 须 byte 序排序（bedGraphToBigWig v2.8），故统一 LC_COLLATE=C sort。
+    def sense        = meta.signal_end == '3'
+    def offset_opt   = signal == 'single' ? (sense ? '--Offset -1' : '--Offset 1') : ''
+    def plus_filter  = sense ? 'reverse' : 'forward'
+    def minus_filter = sense ? 'forward' : 'reverse'
     """
-    # spike-in：combined BAM 含 spike_* 染色体（spikein_concat.nf 统一加 spike_ 前缀）。
-    # 下游只关心主基因组，chrom.sizes 与各 bedGraph 一律剔除 spike_* 染色体，使 bigWig/bedGraph 为纯主基因组。
-    samtools view -H ${bam} | awk '/^@SQ/ {sub(/SN:/, "", \$2); sub(/LN:/, "", \$3); print \$2, \$3}' | awk '\$1 !~ /^spike_/' | sort -k1,1 > chrom.sizes
+    set -euo pipefail
 
-    # single base coverage
+    samtools view -H ${bam} | awk '/^@SQ/ {sub(/SN:/, "", \$2); sub(/LN:/, "", \$3); print \$2, \$3}' | LC_COLLATE=C sort -k1,1 > chrom.sizes
+
+    # plus（+ 链基因信号）
     bamCoverage \\
         --bam ${bam} \\
-        --outFileName ${meta.sample}_plus.bedgraph \\
+        --outFileName ${meta.sample}_${signal}_plus.bedgraph \\
         --outFileFormat bedgraph \\
-        --scaleFactor 1 \\
-        --Offset 1 \\
-        --filterRNAstrand forward \\
+        --scaleFactor 1 ${offset_opt} \\
+        --filterRNAstrand ${plus_filter} \\
         --binSize 1 \\
         --numberOfProcessors ${task.cpus} \\
         --normalizeUsing None \\
         --skipNAs
+    LC_COLLATE=C sort -k1,1 -k2,2n -o ${meta.sample}_${signal}_plus.bedgraph ${meta.sample}_${signal}_plus.bedgraph
 
+    # minus（- 链基因信号，取负）
     bamCoverage \\
         --bam ${bam} \\
-        --outFileName ${meta.sample}_minus.bedgraph \\
+        --outFileName ${meta.sample}_${signal}_minus.bedgraph \\
         --outFileFormat bedgraph \\
-        --scaleFactor -1 \\
-        --Offset 1 \\
-        --filterRNAstrand reverse \\
+        --scaleFactor -1 ${offset_opt} \\
+        --filterRNAstrand ${minus_filter} \\
         --binSize 1 \\
         --numberOfProcessors ${task.cpus} \\
         --normalizeUsing None \\
         --skipNAs
+    LC_COLLATE=C sort -k1,1 -k2,2n -o ${meta.sample}_${signal}_minus.bedgraph ${meta.sample}_${signal}_minus.bedgraph
 
-    # full read coverage
-    
+    # CPM：raw bedGraph x (1e6/main_mapped)
+    awk -v s="${meta.scale_cpm}" 'BEGIN{OFS="\\t"}{\$4=\$4*s; print}' ${meta.sample}_${signal}_plus.bedgraph  > ${meta.sample}_${signal}_plus_cpm.bedgraph
+    awk -v s="${meta.scale_cpm}" 'BEGIN{OFS="\\t"}{\$4=\$4*s; print}' ${meta.sample}_${signal}_minus.bedgraph > ${meta.sample}_${signal}_minus_cpm.bedgraph
+
+    bedGraphToBigWig ${meta.sample}_${signal}_plus.bedgraph       chrom.sizes ${meta.sample}_${signal}_plus.bigWig
+    bedGraphToBigWig ${meta.sample}_${signal}_minus.bedgraph      chrom.sizes ${meta.sample}_${signal}_minus.bigWig
+    bedGraphToBigWig ${meta.sample}_${signal}_plus_cpm.bedgraph   chrom.sizes ${meta.sample}_${signal}_plus_cpm.bigWig
+    bedGraphToBigWig ${meta.sample}_${signal}_minus_cpm.bedgraph  chrom.sizes ${meta.sample}_${signal}_minus_cpm.bigWig
+
+    # spike 版（仅开 spike 时生成）
+    ${meta.scale_spike != null ? """
+    awk -v s="${meta.scale_spike}" 'BEGIN{OFS="\\t"}{\$4=\$4*s; print}' ${meta.sample}_${signal}_plus.bedgraph  > ${meta.sample}_${signal}_plus_spike.bedgraph
+    awk -v s="${meta.scale_spike}" 'BEGIN{OFS="\\t"}{\$4=\$4*s; print}' ${meta.sample}_${signal}_minus.bedgraph > ${meta.sample}_${signal}_minus_spike.bedgraph
+    bedGraphToBigWig ${meta.sample}_${signal}_plus_spike.bedgraph  chrom.sizes ${meta.sample}_${signal}_plus_spike.bigWig
+    bedGraphToBigWig ${meta.sample}_${signal}_minus_spike.bedgraph chrom.sizes ${meta.sample}_${signal}_minus_spike.bigWig
+    """ : ''}
     """
 }
+
+
+// bamCoverage \
+//  -b HS0_rep2.bam \
+//  -o HS0_rep2_plus_deeptools.bedgraph \
+//  --binSize 1 \
+//  --filterRNAstrand forward \
+//  --Offset 1 \
+//  --outFileFormat bedgraph \
+// 	--numberOfProcessors 10 \
+//  --skipNAs
+// 与 bedtools genomecov -ibam ${bam} -5 -strand - -bg 一致（bamCoverage --filterRNAstrand forward = FLAG16 反向比对 = -strand -，实测正确）

@@ -2,72 +2,86 @@
 # PRO-seq — Nextflow 自动化分析流程
 # ============================================================
 
-# ---- 项目基本信息 ----
-name: PRO-seq
-projectNo.: projectNo
-institute: institute
-sample_type: cell
-sample_sheet: samplesheet.csv
-sample_number: 2
-species: mouse
-build: 
-gtf: 
-genome_fasta: 
+# ---- 项目信息与报告 ----
+project:
+  name: PRO-seq                 # 项目名称
+  project_no: projectNo         # 项目编号
+  institute: institute          # 单位/机构
+  sample_type: cell             # 样本类型
+  sample_number: 2              # 样本数
+  sample_sheet: samplesheet.csv # 样本表（相对启动目录）
+  report: true                  # 开关：false 完全跳过报告步骤
 
-# ---- Spike-in 配置（无 spike-in 则留空）----
-# spike_genome 填 information_config 里的 section 名（如 dm6）；留空则完全跳过 spike-in。
-spike_genome: 
-spike_fasta:             # 可选：直接给 spike fasta 路径，覆盖 DB 解析
-spike_gtf:               # 预留（本次不参与计数，idxstats 按染色体统计）
-spike_index:             # 可选：预构建「主+spike 合并」bowtie2 index 前缀；给则跳过 concat+build
-spike_chroms:            # 可选：spike 染色体名单文件（配合 spike_index，不再从 spike_fasta 派生）
-spike_min_fraction: 0.0  # spike-in reads 占比下限（spike_count / total_mapped），<= 此值报错；0.0 = 仅拒绝 0 spike reads
+# ---- 参考基因组 ----
+reference:
+  species: mouse                # 物种（必填）
+  build:                        # 可选：覆盖 species 映射的构建名
+  gtf:                          # 可选：覆盖数据库 gtf
+  fasta:                        # 可选：覆盖数据库 genome fasta
 
-# ---- 分析参数 ----
-adapter: I                     # [I, UMI, HT, SP 择其一]
-adapter_sequence:              # 仅 adapter=I 时生效
-umi_length: 7                  # UMI 长度（仅 adapter=UMI 时生效）
-signal_mode: single            # 后续分析(metagene/PI)信号类型：single=单碱基5'端(默认) / full=full read 全长覆盖度 / both=两者都算(对比用)
-strandedness: reverse          # R1 相对新生 RNA 的方向：reverse=R1 反向互补(antisense，标准 PRO-seq，默认) / forward=R1 同向(sense)
-remove_rrna: false             # 比对前去 rRNA(opt-in)：bowtie2 比对 rRNA_index，只按 R1 判定；要求物种段配 rRNA_index
+# ---- Spike-in 配置 ----
+spike:
+  enabled: false                # 唯一开关：false 时其余 spike.* 键被忽略；true 时 build/fasta/index 至少给一个
+  build:                        # build 填 information_config 里的 section 名（如 dm6）
+  fasta:                        # 可选：直接给 spike fasta 路径，覆盖 build 解析
+  index:                        # 可选：预构建「主+spike 合并」bowtie2 index 前缀；给则跳过 concat+build
+  chroms:                       # 可选：spike 染色体名单文件（配合 index，不再从 fasta 派生）
 
-# ---- 报告 ----
-report: true                  # 开关：false 完全跳过报告步骤
+# ---- 接头修剪与文库方向 ----
+trimming:
+  r1_orientation: reverse       # samplesheet r1 列相对新生 RNA 的方向：reverse=R1 反义(antisense，标准 PRO-seq) / forward=R1 同义(sense)
+  adapter_r1:                   # 可选：R1/SE 3′ 接头；留空 = fastp 自动检测
+  adapter_r2:                   # 可选：R2 3′ 接头；留空 = 沿用 R1 序列（PE）
+
+# ---- UMI 提取与去重 ----
+umi:
+  enabled: false                # 是否启用 UMI 提取 + 比对后去重
+  location: read1               # read1|read2|per_read（read2/per_read 仅 PE）
+  length: 8                     # UMI 长度（bp）
+
+# ---- rRNA ----
+rrna:
+  align: false                  # 是否比对 rRNA(opt-in)：bowtie2 比对 rRNA_index，按 signal read 判定
+  remove: false                 # 是否去除比对上 rRNA 的 reads；需 align=true
 
 # ---- 质控阈值 ----
 threshold:
-  data_amount: 9.3G            # 双端数据量阈值
-  data_percentage: 0.8         # 容许偏差比例
+  data_amount: 9.3G             # 双端数据量阈值
+  data_percentage: 0.8          # 容许偏差比例
   duplicate_rate: 0.99          # 重复率阈值
-  q30_thres: 0.7               # Q30 碱基占比阈值（fastp QC）
-  mapping_rate: 0.2            # 比对率阈值
-  de_number: 300               # 差异基因数量阈值
+  q30_thres: 0.7                # Q30 碱基占比阈值（fastp QC）
+  mapping_rate: 0.2             # 比对率阈值
+  de_number: 300                # 差异基因数量阈值
+
+# ---- Pol II 覆盖度信号 ----
+pol2:
+  signal_mode: single           # 轨道类型：single=单碱基活性位点端(默认，PRO-seq) / full=full read 全长覆盖度(GRO-seq 常用) / both=两者都算
 
 # ---- TSS 暂停指数参数 ----
 tss:
-  upstream: 50                 # TSS 上游窗口（bp），默认 TSS-50bp
-  downstream: 300              # TSS 下游窗口（bp），默认 TSS+300bp
-  genebody_offset: 301         # 基因体起始偏移（bp），TSS+301bp 起
-  min_genebody_length: 800     # 最小 genebody 长度（bp），短于此值不计算 PI（实际基因全长阈值 = 此值 + genebody_offset）
-  pi_pseudocount: 1e-3         # PI 分子分母同加的伪计数，避免 genebody=0 时分母为 0
+  upstream: 50                  # TSS 上游窗口（bp），默认 TSS-50bp
+  downstream: 300               # TSS 下游窗口（bp），默认 TSS+300bp
+  genebody_offset: 301          # 基因体起始偏移（bp），TSS+301bp 起
+  min_genebody_length: 800      # 最小 genebody 长度（bp），短于此值不计算 PI（实际基因全长阈值 = 此值 + genebody_offset）
+  pi_pseudocount: 1e-3          # PI 分子分母同加的伪计数，避免 genebody=0 时分母为 0
 
 # ---- 信号表（逐碱基 Pol II 信号表；转录本级别，位点=每转录本 pause 窗口内局部峰）----
 signal_table:
-  active_frac: 0.005          # 活跃转录本：genebody 密度下限 = 候选转录本密度中位数 × active_frac
-  peak_frac: 0.1              # 位点阈值（叠加在局部峰之上）：组均值 Signal >= 该转录本 pause 峰 × peak_frac
-  noise_quantile: 0.9         # 位点噪声线 = 全体窗口位点 Signal 的该分位（0 = 关）
-  min_reps: 2                 # 组内 >= min_reps 个重复达阈值（不足时要求全部）
+  active_frac: 0.005            # 活跃转录本：genebody 密度下限 = 候选转录本密度中位数 × active_frac
+  peak_frac: 0.1                # 位点阈值（叠加在局部峰之上）：组均值 Signal >= 该转录本 pause 峰 × peak_frac
+  noise_quantile: 0.9           # 位点噪声线 = 全体窗口位点 Signal 的该分位（0 = 关）
+  min_reps: 2                   # 组内 >= min_reps 个重复达阈值（不足时要求全部）
 
 # ---- Metagene 分析 ----
 metagene:
-  profile_upstream: 1000       # profile TSS 上游窗口（bp）
-  profile_downstream: 1000     # profile TSS 下游窗口（bp）
-  heatmap_upstream: 50         # heatmap TSS 上游窗口（bp）
-  heatmap_downstream: 150      # heatmap TSS 下游窗口（bp）
-  bin_size: 10                 # bin 大小（bp）
+  profile_upstream: 1000        # profile TSS 上游窗口（bp）
+  profile_downstream: 1000      # profile TSS 下游窗口（bp）
+  heatmap_upstream: 50          # heatmap TSS 上游窗口（bp）
+  heatmap_downstream: 150       # heatmap TSS 下游窗口（bp）
+  bin_size: 10                  # bin 大小（bp）
 
 # ---- 差异分析 ----
 diff:
-  tool: edger                  # 差异分析方法：edger(默认) / deseq2
-  compared_groups:             # 比较组(treatment vs control, FC, P, paired/unpaired);不同比较可各设阈值
-    - treatment, control, 1.5, 0.05, unpaired
+  tool: deseq2                  # 差异分析方法：deseq2(默认) / edger
+  compared_groups:              # 比较组(treatment vs control, FC, P, paired/unpaired);不同比较可各设阈值
+#    - treatment, control, 1.5, 0.05, unpaired

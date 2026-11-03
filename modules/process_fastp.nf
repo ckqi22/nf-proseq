@@ -12,7 +12,7 @@ process PROCESS_FASTP {
     """
     mkdir -p stat
     
-    ${params.python} /workplace/pipeline/WTSS/scripts/fastp_results_organise.py \\
+    python3 /workplace/pipeline/WTSS/scripts/fastp_results_organise.py \\
         -i ./ \\
         -o ./ \\
         --q30_thres ${params.threshold.q30_thres} \\
@@ -20,7 +20,7 @@ process PROCESS_FASTP {
         --data_amount ${params.threshold.data_amount} \\
         --data_percentage ${params.threshold.data_percentage}
 
-    ${params.r} /workplace/pipeline/code/base_quality_plot.R \\
+    Rscript /workplace/pipeline/code/base_quality_plot.R \\
         -i ./ \\
         -o ./ \\
         --width 7 --height 7 \\

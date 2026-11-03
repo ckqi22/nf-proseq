@@ -12,6 +12,8 @@
 #   - carry 'Length' from the first file (annotation-derived, identical across
 #     samples) so it stays a single column
 #   - strip trailing '.bam' from sample columns so they match sample names
+#   - drop genes with zero counts in every sample (raw counts, before any
+#     normalization); this matrix feeds both the expression profile and DE
 # =============================================================================
 suppressWarnings(suppressMessages({
     library(argparser)
@@ -34,9 +36,9 @@ read_counts <- function(f) {
         stop("[featurecounts_merge] expected 1 count column in ", f,
              ", got ", length(cnt_cols))
 
-    # 先剥 R1-only BAM 的 ".r1.bam" 后缀，再剥普通 ".bam"，否则列名会残留
-    # ".r1" 与 samplesheet 的样本名不匹配。
-    sample <- sub("\\.r1\\.bam$", "", cnt_cols[1], ignore.case = TRUE)
+    # 先剥 signal-read BAM 的 ".signal.bam" 后缀，再剥普通 ".bam"，否则列名会残留
+    # ".signal" 与 samplesheet 的样本名不匹配。
+    sample <- sub("\\.signal\\.bam$", "", cnt_cols[1], ignore.case = TRUE)
     sample <- sub("\\.bam$", "", sample, ignore.case = TRUE)
     list(gene_id = dt$Geneid, length = dt$Length, sample = sample, count = dt[[cnt_cols[1]]])
 }
@@ -67,6 +69,14 @@ main <- function(argv) {
     res$Length <- length_by_gene[match(res$gene_id, names(length_by_gene))]
     sample_cols <- setdiff(names(res), c("gene_id", "Length"))
     res <- res[c("gene_id", "Length", sample_cols)]
+
+    # 全样本 raw count 均为 0 的基因不进入下游（profile / DE）。
+    # CPM/FPKM 分母是 main_mapped，不是 colSums，删除这些行不影响其余基因归一化。
+    n_before <- nrow(res)
+    keep <- rowSums(res[, sample_cols, drop = FALSE], na.rm = TRUE) > 0
+    res <- res[keep, , drop = FALSE]
+    message("[featurecounts_merge] removed ", n_before - nrow(res),
+            " genes with zero counts in all samples")
 
     write.table(res, file = argv$output, sep = "\t", quote = FALSE, row.names = FALSE)
     message("[featurecounts_merge] ", nrow(res), " genes x ", ncol(res),

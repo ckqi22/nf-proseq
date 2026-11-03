@@ -3,7 +3,8 @@ process FASTP {
 
     input:
     tuple val(meta), path(reads)
-    val adapter_type
+    val trimming
+    val umi
 
     output:
     tuple val(meta), path("*_R{1,2}_trimmed.fastq.gz"), emit: trimmed_reads
@@ -12,18 +13,23 @@ process FASTP {
     path("*.log"), emit: log
 
     script:
-    def args = ""
-    if (adapter_type == "UMI" || adapter_type == "HT" || adapter_type == "SP") {
-        args = "-U --umi_loc=per_read --umi_len=${params.umi_length} --umi_prefix=UMI --trim_poly_x"
-    } else if (adapter_type == "I") {
-        // PRO-seq 标准 3' 接头 (Illumina TruSeq small RNA RA3: TGGAATTCTCGGGTGCCAAGG)。
-        // --trim_poly_g 去除NovaSeq 2-color 化学产生的 poly-G 尾巴
-        // --trim_poly_x 去掉末端单碱基 poly 尾巴；
-        // 接头序列仅在 params.adapter_sequence 提供时才显式传 --adapter_sequence
-        def adapter_seq = params.adapter_sequence?.trim() ? params.adapter_sequence.trim() : (meta.single_end ? "TGGAATTCTCGGGTGCCAAGG" : "")
-        def adapter_args = adapter_seq ? "--adapter_sequence ${adapter_seq}" : ""
-        args = ("${adapter_args} --trim_poly_g --trim_poly_x").trim()
+    // PRO-seq 标准 3' 接头 (Illumina TruSeq small RNA RA3: TGGAATTCTCGGGTGCCAAGG)。
+    // --trim_poly_g 去除NovaSeq 2-color 化学产生的 poly-G 尾巴
+    // --trim_poly_x 去掉末端单碱基 poly 尾巴；
+    // 接头序列留空时由 fastp 自动检测（PE 已开启 --detect_adapter_for_pe）。
+    def adapter_r1 = trimming.adapter_r1?.trim() ?: ""
+    def adapter_r2 = trimming.adapter_r2?.trim() ?: ""
+
+    def args = ["--trim_poly_g", "--trim_poly_x"]
+    if (adapter_r1) args << "--adapter_sequence ${adapter_r1}"
+    if (adapter_r2) args << "--adapter_sequence_r2 ${adapter_r2}"
+    def adapter_args = args.join(" ")
+
+    def umi_args = ""
+    if (umi.enabled) {
+        umi_args = "-U --umi_loc=${umi.location} --umi_len=${umi.length} --umi_prefix=UMI --umi_delim=:"
     }
+
     if (meta.single_end) {
         reads_args          = "--in1 ${reads}"
         trimmed_reads_args  = "--out1 ${meta.sample}_R1_trimmed.fastq.gz"
@@ -42,6 +48,7 @@ process FASTP {
     --report_title ${meta.sample} \\
     --thread ${task.cpus} \\
     ${detect_adapter_args} \\
-    ${args} > ${meta.sample}.log 2>&1
+    ${adapter_args} \\
+    ${umi_args} > ${meta.sample}.log 2>&1
     """
 }

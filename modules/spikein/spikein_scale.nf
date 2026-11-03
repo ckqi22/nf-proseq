@@ -1,27 +1,25 @@
 process SPIKEIN_SCALE {
     tag "spikein_scale"
 
-    container "nf-proseq:1.0.0"
-
-    // 收集全样本 *_spike_count.txt（每文件单行整数，样本名 = basename 去掉 .spike_count.txt），
-    // 调 bin/spikein_scale.R 计算因子表。
-    // 调用方式：SPIKEIN_SCALE(SPIKEIN_COUNT.out.counts.map{_m, f -> f}.collect())
+    // 输入已是每样本 [sample, spike_mapped, total_mapped]（spikein.nf 按样本名排序），
+    // 直接写成 bin/spikein_scale.R 要求的三列 TSV，再计算因子表。
 
     input:
-    path spike_counts
+    val spike_counts    // List<[sample, spike_mapped, total_mapped]>，按样本名排序
 
     output:
-    path "spikein_scale_factors.tsv", emit: factors   // sample spike_count factor size_factor
+    path "spikein_scale_factors.tsv", emit: factors
+    // sample  spike_count  total_mapped  spike_fraction  factor  size_factor
 
     script:
+    def counts_tsv = spike_counts.collect { row -> row.join('\t') }.join('\n')
     """
-    for f in ${spike_counts}; do
-        s=\$(basename "\$f" .spike_count.txt)
-        printf '%s\t%s\n' "\$s" "\$(cat "\$f")" >> spike_counts.tsv
-    done
+    set -euo pipefail
+
+    printf '%s\\n' '${counts_tsv}' > spike_total.tsv
 
     Rscript ${projectDir}/bin/spikein_scale.R \\
-        --counts spike_counts.tsv \\
+        --counts spike_total.tsv \\
         --output_dir ./
     """
 }

@@ -1,8 +1,8 @@
 #!/usr/bin/env Rscript
 # =============================================================================
-# normalize.R — Normalize a count matrix to CPM / FPKM so samples are
+# normalize.R — Normalize a count matrix to CPM / FPKM / RPKM so samples are
 # comparable. Each normalization method is a function; which methods to run is
-# selected via --methods (comma-separated), default "cpm,fpkm" (both).
+# selected via --methods (comma-separated).
 #
 # Input matrix (tab-separated, header):  gene_id  Length  <sample1>  <sample2> ...
 # Output matrix:                         gene_id  <s>.<Suffix> ...
@@ -11,6 +11,10 @@
 #   CPM  / RPM  = count * 1e6 / library_size
 #   FPKM / RPKM = count * 1e9 / (length * library_size)
 #   Spike       = count * 1e6 / spike_count   (via --spike_factors, independent of --methods)
+#
+# 计数来自单端化 signal read（featureCounts 不加 -p）：SE 一条 read 一个分子，
+# 用 .Rpkm；PE 一个 fragment 由一条 signal read 代表、恰好计一次，用 .Fpkm。
+# 两者公式相同、数值等价，仅列名不同。每次运行只输出其中一种表达列。
 # =============================================================================
 suppressWarnings(suppressMessages({
     library(argparser)
@@ -20,7 +24,7 @@ suppressWarnings(suppressMessages({
 argv <- arg_parser("Normalize a count matrix (CPM/FPKM/RPKM, multi-method)")
 argv <- add_argument(argv, "--input",   help = "Count matrix (gene_id, Length, samples)")
 argv <- add_argument(argv, "--methods", help = "Comma-separated: cpm | fpkm | rpkm", default = "cpm,fpkm")
-argv <- add_argument(argv, "--total_mapped", help = "Comma-separated *.main_mapped.txt (sample -> pure-main read1 mapped count, spike removed); CPM/FPKM/RPKM denominator")
+argv <- add_argument(argv, "--total_mapped", help = "Comma-separated *.main_mapped.txt (sample -> pure-main signal-read mapped count, spike removed); CPM/FPKM/RPKM denominator")
 argv <- add_argument(argv, "--spike_factors", help = "Optional spikein_scale_factors.tsv (sample spike_count factor size_factor); append .Spike column = count x factor (1e6/spike_count), independent of lib_size")
 argv <- add_argument(argv, "--output",  help = "Output normalized matrix (tsv)")
 argv <- parse_args(argv)
@@ -28,9 +32,9 @@ argv <- parse_args(argv)
 # ── Normalization methods (each takes count matrix + gene length + per-sample denominator) ──
 norm_fun <- list(
     cpm  = function(mat, len, lib) sweep(mat, 2, lib, "/") * 1e6,
-    fpkm = function(mat, len, lib) sweep(mat, 2, lib, "/") * 1e9 / len,
-    rpkm = function(mat, len, lib) sweep(mat, 2, lib, "/") * 1e9 / len   # FPKM alias
+    fpkm = function(mat, len, lib) sweep(mat, 2, lib, "/") * 1e9 / len
 )
+norm_fun$rpkm <- norm_fun$fpkm   # RPKM 与 FPKM 数值等价，仅列名不同
 suffix <- c(fpkm = "Fpkm", cpm = "Cpm", rpkm = "Rpkm")   # method -> column suffix
 
 main <- function(argv) {
@@ -53,7 +57,7 @@ main <- function(argv) {
     storage.mode(mat) <- "double"
     len <- as.numeric(dt$Length)
 
-    # 归一化分母：--total_mapped 传入每样本 main_mapped（纯主 read1 mapped，已由 EXTRACT_R1 剔 spike）。
+    # 归一化分母：--total_mapped 传入每样本 main_mapped（纯主 signal-read mapped，已由 EXTRACT_SIGNAL_READ 剔 spike）。
     #   不再回退 colSums（基因区计数与 total_mapped 口径不同，混用会导致跨样本 CPM 不可比），
     #   缺失/非正直接报错。
     if (is.null(argv$total_mapped) || is.na(argv$total_mapped) || !nzchar(argv$total_mapped))
@@ -71,7 +75,7 @@ main <- function(argv) {
         stop("[normalize] 缺 total_mapped 的样本: ", paste(miss, collapse = ", "))
     lib_size <- lib_size[sample_cols]   # 按矩阵列序重排（sweep 按位置对齐，files 收集顺序可能与列序不一致）
 
-    # spike-in：分母已由 EXTRACT_R1 直接产出 main_mapped（纯主，已剔 spike），此处不再减 spike_count。
+    # spike-in：分母已由 EXTRACT_SIGNAL_READ 直接产出 main_mapped（纯主，已剔 spike），此处不再减 spike_count。
     #   sf 仅用于下方追加 .Spike 列（count × 1e6/spike_count）。
     sf <- NULL
     if (!is.null(argv$spike_factors) && !is.na(argv$spike_factors) && nzchar(argv$spike_factors)) {
@@ -79,12 +83,9 @@ main <- function(argv) {
             stop("[normalize] --spike_factors not found: ", argv$spike_factors)
         sf <- read.delim(argv$spike_factors, header = TRUE, sep = "\t", stringsAsFactors = FALSE)
     }
-    if (any(lib_size <= 0))
-        stop("[normalize] 分母（main_mapped）非正: ",
-             paste(names(lib_size)[lib_size <= 0], collapse = ", "))
-
-    # Fixed column order Fpkm -> Cpm -> Rpkm, regardless of --methods order.
-    out_order <- c("fpkm", "cpm", "rpkm")
+    # Fixed column order: expression (Fpkm or Rpkm) -> Cpm, regardless of --methods order.
+    # SE 的 --methods 为 cpm,rpkm → 输出 Rpkm, Cpm；PE 为 cpm,fpkm → Fpkm, Cpm。
+    out_order <- c("fpkm", "rpkm", "cpm")
     out_order <- out_order[out_order %in% methods]
 
     res <- data.frame(gene_id = dt$gene_id, stringsAsFactors = FALSE, check.names = FALSE)

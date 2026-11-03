@@ -6,7 +6,6 @@ suppressPackageStartupMessages({
   library(argparse)
   library(openxlsx)
   library(yaml)
-  library(dplyr)
   library(reticulate)
 })
 
@@ -56,21 +55,26 @@ custom_handlers <- list(
 )
 config <- yaml.load(readLines(config_file), handlers = custom_handlers)
 
-get_field <- function(config, key, default = '') {
-  v <- config[[key]]
+get_field <- function(config, path, default = '') {
+  keys <- strsplit(path, '.', fixed = TRUE)[[1]]
+  v <- config
+  for (key in keys) {
+    if (!is.list(v) || is.null(v[[key]])) return(default)
+    v <- v[[key]]
+  }
   if (is.null(v) || length(v) == 0 || (length(v) == 1 && is.na(v))) return(default)
   as.character(v[1])
 }
 
-name          <- get_field(config, 'name', 'PRO-seq')
-project_no    <- get_field(config, 'projectNo.')
-institute     <- get_field(config, 'institute')
-species       <- get_field(config, 'species')
-build         <- get_field(config, 'build')
-sample_type   <- get_field(config, 'sample_type')
-sample_number <- get_field(config, 'sample_number')
-strandedness  <- get_field(config, 'strandedness', 'reverse')
-gtf_file      <- get_field(config, 'gtf')
+name           <- get_field(config, 'project.name', 'PRO-seq')
+project_no     <- get_field(config, 'project.project_no')
+institute      <- get_field(config, 'project.institute')
+species        <- get_field(config, 'reference.species')
+build          <- get_field(config, 'reference.build')
+sample_type    <- get_field(config, 'project.sample_type')
+sample_number  <- get_field(config, 'project.sample_number')
+r1_orientation <- get_field(config, 'trimming.r1_orientation', 'reverse')
+gtf_file       <- get_field(config, 'reference.gtf')
 species_title <- gsub(' ', '_', tools::toTitleCase(tolower(species)))
 current_date  <- paste(unlist(strsplit(as.character(Sys.Date()), '-')), collapse = '')
 
@@ -79,6 +83,7 @@ current_date  <- paste(unlist(strsplit(as.character(Sys.Date()), '-')), collapse
 # config.txt，含 `build:`/`gtf:` 行）解析，使 IGV 章节能拷到 gtf。
 resolved_build <- NULL
 resolved_gtf   <- NULL
+resolved_r1    <- NULL
 if (!is.null(resolved_config) && file.exists(resolved_config)) {
   lines <- readLines(resolved_config, warn = FALSE)
   for (ln in lines) {
@@ -88,11 +93,14 @@ if (!is.null(resolved_config) && file.exists(resolved_config)) {
     v <- trimws(paste(kv[-1], collapse = ':'))
     if (k == 'build') resolved_build <- v
     else if (k == 'gtf') resolved_gtf <- v
+    else if (k == 'r1_orientation') resolved_r1 <- v
   }
 }
 if (is.null(build) || build == '' || build == 'null' || is.na(build)) build <- resolved_build
 if (is.null(gtf_file) || gtf_file == '' || is.na(gtf_file)) gtf_file <- resolved_gtf
 if (is.null(build) || is.na(build)) build <- ''
+# 以 parse_config.py 实际生效的值为准（CLI 覆盖 params.yml 时报告不落后）
+if (!is.null(resolved_r1) && nzchar(resolved_r1)) r1_orientation <- resolved_r1
 
 output_dir <- file.path(output_dir,
                         paste0(name, '_', project_no, '_', species_title,
@@ -131,11 +139,11 @@ safe_cp_to <- function(src, dest_path) {
 #   gsea.Gene.A_vs_B_GeneBody_paired.pathway   -> gsea.Gene.A_vs_B.pathway（保留区分后缀）
 rename_enrich <- function(name) {
   if (grepl('^go\\.(up|down)\\.Gene\\.', name))
-    return(sub('^go\\.(up|down)\\.Gene\\.(.+)_GeneBody_(paired|unpaired)$', '\\1.go.gene.\\2', name))
+    return(sub('^go\\.(up|down)\\.Gene\\.(.+)_GeneBody_(paired|unpaired|2sample)$', '\\1.go.gene.\\2', name))
   if (grepl('^pathway\\.(up|down)\\.Gene\\.', name))
-    return(sub('^pathway\\.(up|down)\\.Gene\\.(.+)_GeneBody_(paired|unpaired)$', '\\1.pathway.gene.\\2', name))
+    return(sub('^pathway\\.(up|down)\\.Gene\\.(.+)_GeneBody_(paired|unpaired|2sample)$', '\\1.pathway.gene.\\2', name))
   if (grepl('^gsea\\.Gene\\.', name))
-    return(sub('^gsea\\.Gene\\.(.+)_GeneBody_(paired|unpaired)\\.(pathway|go)$', 'gsea.Gene.\\1.\\3', name))
+    return(sub('^gsea\\.Gene\\.(.+)_GeneBody_(paired|unpaired|2sample)\\.(pathway|go)$', 'gsea.Gene.\\1.\\3', name))
   name
 }
 
@@ -167,40 +175,58 @@ sample_information <- function(samplesheet, config, build, output_dir) {
   groups  <- if ('group' %in% colnames(ss)) ss$group else rep('unknown', nrow(ss))
   groups[is.na(groups) | groups == ''] <- 'unknown'
 
+  # 每样本信号 read / 末端：PE 由 r1_orientation 决定 R1/R2，SE 恒为 R1。
+  # r2 列可能缺失或为 NA/空串；nzchar(NA) 为 TRUE，必须先 is.na 再判断。
+  is_pe <- if ('r2' %in% colnames(ss)) {
+    !is.na(ss$r2) & nzchar(trimws(ss$r2))
+  } else {
+    rep(FALSE, length(samples))
+  }
+  signal_read <- ifelse(is_pe, if (r1_orientation == 'forward') 'R2' else 'R1', 'R1')
+  signal_end  <- ifelse(is_pe, '5',
+                        if (r1_orientation == 'forward') '3' else '5')
+  signal_end_label <- ifelse(signal_end == '3', "3'-end", "5'-end")
+
   sample_df <- data.frame(
     `Sample ID`      = seq_along(samples),
     `Sample Name`    = samples,
     `Group Name`     = groups,
+    `Signal Read`    = signal_read,
+    `Signal End`     = signal_end_label,
     `Quality Status` = rep('OK', length(samples)),
     check.names      = FALSE
   )
 
   wb <- createWorkbook()
   addWorksheet(wb, 'Sheet1')
-  setColWidths(wb, 'Sheet1', cols = 1:4, widths = 20)
+  setColWidths(wb, 'Sheet1', cols = 1:6, widths = 20)
   modifyBaseFont(wb, fontSize = 11, fontColour = 'black', fontName = 'Times New Roman')
 
   writeData(wb, 'Sheet1', 'Table 1. Sample Information', startRow = 1, startCol = 1)
+  signal_read_summary <- if (length(unique(signal_read)) == 1) unique(signal_read) else 'mixed (see sample table)'
+  signal_end_summary  <- if (length(unique(signal_end_label)) == 1) unique(signal_end_label) else 'mixed (see sample table)'
   info_rows <- list(
     c('Species', tools::toTitleCase(tolower(species))),
     c('Sample type', sample_type),
     c('Sample number', sample_number),
     c('Genome build', build),
-    c('Library orientation (R1 vs nascent RNA)', strandedness)
+    c('Library orientation (R1 vs nascent RNA)', r1_orientation),
+    c('Signal read', signal_read_summary),
+    c('Signal end', signal_end_summary)
   )
   for (i in seq_along(info_rows)) {
     writeData(wb, 'Sheet1', info_rows[[i]][1], startRow = 1 + i, startCol = 1)
     writeData(wb, 'Sheet1', info_rows[[i]][2], startRow = 1 + i, startCol = 2)
   }
 
-  data_row <- 7
+  data_row <- 2 + length(info_rows)
   writeData(wb, 'Sheet1', sample_df, startRow = data_row, startCol = 1, rowNames = FALSE)
 
   addStyle(wb, 'Sheet1', title_style, rows = 1, cols = 1)
   addStyle(wb, 'Sheet1', common_style, rows = 2:(data_row - 1), cols = 1)
-  addStyle(wb, 'Sheet1', common_style, rows = data_row, cols = 1:4)
+  addStyle(wb, 'Sheet1', common_style, rows = data_row, cols = 1:6)
   addStyle(wb, 'Sheet1', centre_style, rows = (data_row + 1):(data_row + nrow(sample_df)),
-           cols = 1:4, gridExpand = TRUE)
+           cols = 1:6, gridExpand = TRUE)
 
   saveWorkbook(wb, file.path(output_dir, 'Project_Info.xlsx'), overwrite = TRUE)
 }

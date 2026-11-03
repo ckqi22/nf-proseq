@@ -1,8 +1,6 @@
 process ANNOTATE {
     tag "${name}"
 
-    container "nf-proseq:1.0.0"
-
     input:
     path raw             // raw count matrix (gene_id, length, samples)
     path normalized      // normalize.R output (gene_id, <s>.<Suffix>)

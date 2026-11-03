@@ -30,7 +30,7 @@ argv <- add_argument(argv, "--min_genebody_len", help = "Min genebody region len
 argv <- add_argument(argv, "--peak_frac",      help = "Site threshold: group-mean Signal >= transcript pause-peak x this fraction (default: 0.1)", default = 0.1)
 argv <- add_argument(argv, "--noise_quantile", help = "Site noise floor = this quantile of all pause-window site Signals (default: 0.9; 0 = off)", default = 0.9)
 argv <- add_argument(argv, "--min_reps",       help = "Replicate support: >= this many replicates with Signal >= site threshold (default: 2; all required if group has fewer)", default = 2)
-argv <- add_argument(argv, "--orientation",    help = "Library orientation: 'reverse' (R1 antisense, active site = read 5' end) or 'forward' (R1 sense, active site = read 3' end)", default = "reverse")
+argv <- add_argument(argv, "--active_end",     help = "Active site end label used in the note: 5'-end / 3'-end", default = "5'-end")
 argv <- add_argument(argv, "--output",         help = "Output directory (writes pol2_signal_table.tsv + pol2_signal_table.note.txt) (default: ./)", default = "./")
 argv <- add_argument(argv, "--note_template",  help = "Note template with {active_frac}/{peak_frac}/{noise_quantile}/{min_reps}/{active_end} placeholders")
 argv <- parse_args(argv)
@@ -82,6 +82,7 @@ align_count_matrices <- function(prom, gbd) {
 
 # 密度 = count / 文库代理 × 1e6 / kb（文库代理 = genebody 矩阵列和）
 count_to_density <- function(counts, libsize, region_len_bp) {
+    libsize <- libsize[colnames(counts)]   # sweep 按位置对齐，先按列名重排
     sweep(counts, 2, libsize, "/") * 1e6 / (region_len_bp / 1000)
 }
 
@@ -220,18 +221,16 @@ filter_sites <- function(sites, cpm_mat, man, groups, mean_sig, thr_site, min_re
 
 # ── 注释与输出 ──
 
-# 注释表连接（首列 gene_id，其余列透传表尾；NA 填空串）
+# 注释表连接（首列 gene_id，其余列透传表尾；缺失注释保留 NA）
 append_annotation <- function(out, annotation_path) {
     ann <- read.delim(annotation_path, header = TRUE, sep = "\t", stringsAsFactors = FALSE,
-                      check.names = FALSE, quote = "")
+                      check.names = FALSE, quote = "", comment.char = "")
     names(ann)[1] <- "gene_id"
-    ann[is.na(ann)] <- ""
     ann <- ann[!duplicated(ann$gene_id), , drop = FALSE]
     if (!nrow(ann)) warning("[signal_table] empty annotation table", call. = FALSE)
     ai <- match(out$gene_id, ann$gene_id)
     for (cn in setdiff(names(ann), "gene_id")) {
-        v <- ann[[cn]][ai]
-        out[[cn]] <- ifelse(is.na(v), "", v)
+        out[[cn]] <- ann[[cn]][ai]
     }
     out
 }
@@ -275,9 +274,9 @@ main <- function(argv) {
     # 位点级：单碱基 universe → 局部峰 → 阈值（峰形 + 噪声线）→ 重复支持度
     uni <- build_site_universe(man, g, active)
     mean_sig <- lapply(groups, function(grp)
-        round(rowMeans(uni$cpm_mat[, which(man$group == grp), drop = FALSE]), 2))
+        rowMeans(uni$cpm_mat[, which(man$group == grp), drop = FALSE]))
     names(mean_sig) <- paste0(groups, ".Signal")
-    mean_sig <- as.data.frame(mean_sig, stringsAsFactors = FALSE)
+    mean_sig <- as.data.frame(mean_sig, stringsAsFactors = FALSE, check.names = FALSE)
     site_max <- do.call(pmax, c(as.data.frame(as.matrix(mean_sig)), list(na.rm = TRUE)))
     is_peak <- mark_local_peaks(uni$sites, site_max)
     message("[signal_table] local peaks (per-transcript local maxima): ",
@@ -299,7 +298,7 @@ main <- function(argv) {
         out[[paste0(grp, ".Count")]] <- round(rowSums(uni$raw_mat[keep, cols, drop = FALSE]))
     }
     for (grp in groups) {
-        out[[paste0(grp, ".Signal")]] <- mean_sig[[paste0(grp, ".Signal")]][keep]
+        out[[paste0(grp, ".Signal")]] <- round(mean_sig[[paste0(grp, ".Signal")]][keep], 2)
     }
     out$transcript_id <- gsel$transcript_id
     out$gene_id <- gsel$gene_id
@@ -313,7 +312,7 @@ main <- function(argv) {
     note <- gsub("{peak_frac}",      argv$peak_frac,    note, fixed = TRUE)
     note <- gsub("{noise_quantile}", argv$noise_quantile, note, fixed = TRUE)
     note <- gsub("{min_reps}",       argv$min_reps,     note, fixed = TRUE)
-    note <- gsub("{active_end}",     ifelse(identical(argv$orientation, "forward"), "3'-end", "5'-end"), note, fixed = TRUE)
+    note <- gsub("{active_end}",     argv$active_end,   note, fixed = TRUE)
 
     dir.create(argv$output, showWarnings = FALSE, recursive = TRUE)
     out_path <- file.path(argv$output, "pol2_signal_table.tsv")

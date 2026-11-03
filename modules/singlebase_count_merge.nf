@@ -1,8 +1,6 @@
 process SINGLEBASE_COUNT_MERGE {
     tag "${out_name}"
 
-    container "nf-proseq:1.0.0"
-
     input:
     path(counts)          // list of per-sample count files (collected)
     val samples           // list of sample names (collected, same order as counts)

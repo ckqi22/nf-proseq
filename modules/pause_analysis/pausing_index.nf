@@ -1,7 +1,5 @@
-process pausing_index {
-    tag "pausing_index"
-
-    container "nf-proseq:1.0.0"
+process PAUSING_INDEX {
+    tag "PAUSING_INDEX"
 
     input:
     path promoter_count     // promoter count matrix (gene_id, length, <samples>...)
@@ -11,8 +9,8 @@ process pausing_index {
     path "Pausing_Index.tsv", emit: pi
 
     script:
-    def min_genebody_length = params.tss.min_genebody_length ?: 800
-    def pseudocount     = params.tss.pi_pseudocount ?: 1e-3
+    def min_genebody_length = params.tss.min_genebody_length
+    def pseudocount     = params.tss.pi_pseudocount
     """
     Rscript ${projectDir}/bin/pausing_index.R \\
         --promoter_count ${promoter_count} \\
