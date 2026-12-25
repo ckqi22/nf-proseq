@@ -53,7 +53,7 @@ workflow metagene_group {
     // 组内同信号类型 → 取 metas[0] 的 suffix / signal_track 即可（一致）。
     ch_avg = ch_bw.map { meta, p, m -> [meta.group, meta, p, m] }
                   .groupTuple(by: 0)
-                  .filter { _g, metas, _plusses, _minusses -> metas.size() > 1 }
+                  .filter { _g, metas, _plusses, _minusses -> metas.size() >= 1 }
                   .map { g, metas, plusses, minusses ->
                       [[sample: g, group: g,
                         signal_track: metas[0].signal_track, signal_end: metas[0].signal_end,
